@@ -34,7 +34,7 @@ PG 응답이 유실되거나 같은 요청이 동시에 들어와도 **돈이 �
 
 | 상황 | 막지 않으면 | 막는 장치 | 테스트 |
 |---|---|---|---|
-| 같은 주문의 결제 생성 요청이 동시에 들어옴 | 주문 하나에 결제 두 건 | 주문 행 `FOR UPDATE` 잠금, `payments.order_id` 유일 제약 | `concurrentCreationCommitsExactlyOnePayment` |
+| 같은 주문의 결제 생성 요청이 동시에 들어옴 | 주문 하나에 결제 두 건 | 주문 행 `FOR NO KEY UPDATE` 잠금, `payments.order_id` 유일 제약 | `concurrentCreationWaitsForOrderLockAndCommitsExactlyOnePayment` |
 | 같은 주문으로 결제를 다시 생성 (최초 응답 유실 후 재요청 포함) | 중복 결제, 클라이언트가 기존 결제를 찾지 못함 | 기존 결제 확인 후 409와 기존 `paymentId` 반환 | `createsPaymentFromStoredOrderAndRejectsDuplicate` |
 | 클라이언트가 결제 금액을 함께 보냄 | 결제 금액 변조 | 요청은 `orderId`만 허용하고 정의되지 않은 필드는 400, 금액은 서버의 주문에서 복사 | `doesNotAcceptClientSuppliedPaymentAmount` |
 | 소수 금액이나 long 범위를 넘는 금액 | 반올림·오버플로 | 실수를 정수로 변환하지 않고 역직렬화 단계에서 400 | `rejectsFractionalAndOverflowingAmounts` |
@@ -55,13 +55,15 @@ sequenceDiagram
     participant A as 요청 A
     participant B as 요청 B
     participant DB as PostgreSQL
-    A->>DB: 주문 행 SELECT ... FOR UPDATE
-    B->>DB: 주문 행 SELECT ... FOR UPDATE (A의 커밋까지 대기)
+    A->>DB: 주문 행 SELECT ... FOR NO KEY UPDATE
+    B->>DB: 주문 행 SELECT ... FOR NO KEY UPDATE (A의 커밋까지 대기)
     A->>DB: 결제 없음 확인, READY 결제 저장, 커밋
     DB-->>B: 잠금 획득
     B->>DB: 결제 존재 확인 (READ COMMITTED이므로 A의 커밋이 보임)
-    B-->>B: 409 Conflict
+    B-->>B: 409 Conflict + 기존 paymentId
 ```
+
+JPA의 `PESSIMISTIC_WRITE`는 Hibernate 7에서 PostgreSQL의 `FOR NO KEY UPDATE`로 실행됩니다. 테스트는 두 요청이 우연히 겹치기를 기대하지 않습니다. A가 잠금을 쥔 채 멈춘 동안 B의 DB 세션이 `pg_blocking_pids`로 확인되는 대기 상태인지 검사하므로, 잠금을 제거하면 타이밍과 관계없이 실패합니다.
 
 잠금과 별도로 `payments.order_id` 유일 제약이 DB에서 중복 저장을 막습니다. 이후 승인·취소는 Payment 행을 잠그며, Payment 잠금 뒤에 Order를 잠그는 역순 경로는 만들지 않습니다. ([ADR-0006](docs/adr/0006-order-payment-creation-and-database.md))
 

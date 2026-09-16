@@ -14,9 +14,12 @@ import org.springframework.context.annotation.Import;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
@@ -34,6 +37,7 @@ class OrderPaymentIntegrationTests {
     @Autowired OrderService orders;
     @Autowired PaymentService payments;
     @Autowired JdbcTemplate jdbc;
+    @Autowired PlatformTransactionManager transactionManager;
 
     @Test
     void createsAndReadsOrderThroughApi() throws Exception {
@@ -120,31 +124,41 @@ class OrderPaymentIntegrationTests {
                 .andExpect(jsonPath("$.code").value("PAYMENT_NOT_FOUND"));
     }
 
+    // 두 요청이 우연히 겹치기를 기대하지 않는다. 첫 요청이 잠금을 쥔 동안 두 번째 요청이 DB에서 대기하는지 확인한다.
     @Test
-    void concurrentCreationCommitsExactlyOnePayment() throws Exception {
+    void concurrentCreationWaitsForOrderLockAndCommitsExactlyOnePayment() throws Exception {
         var order = orders.create(UUID.randomUUID(), "buyer-1", 100_000);
-        var ready = new CountDownLatch(2);
-        var start = new CountDownLatch(1);
+        var firstHoldsLock = new CountDownLatch(1);
+        var releaseFirst = new CountDownLatch(1);
+        var transaction = new TransactionTemplate(transactionManager);
+
         try (var executor = Executors.newFixedThreadPool(2)) {
-            var task = (java.util.concurrent.Callable<String>) () -> {
-                ready.countDown();
-                if (!start.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("start timeout");
-                try {
-                    payments.create(order.id());
-                    return "created";
-                } catch (PaymentAlreadyExistsException expected) {
-                    return "conflict";
-                }
-            };
-            var first = executor.submit(task);
-            var second = executor.submit(task);
+            // 커밋 직전에 멈추기 위해 결제 생성을 감싼 트랜잭션 안에서 대기한다.
+            var first = executor.submit(() -> transaction.execute(status -> {
+                var created = payments.create(order.id());
+                firstHoldsLock.countDown();
+                await(releaseFirst);
+                return created;
+            }));
             try {
-                assertThat(ready.await(10, TimeUnit.SECONDS)).isTrue();
+                assertThat(firstHoldsLock.await(10, TimeUnit.SECONDS)).isTrue();
+                var second = executor.submit(() -> payments.create(order.id()));
+
+                assertThat(awaitBlockedSessions(1))
+                        .as("두 번째 요청은 첫 요청이 잡은 주문 행 잠금을 기다려야 한다")
+                        .isTrue();
+                assertThat(second).isNotDone();
+
+                releaseFirst.countDown();
+                var created = first.get(15, TimeUnit.SECONDS);
+                assertThatThrownBy(() -> second.get(15, TimeUnit.SECONDS))
+                        .isInstanceOf(ExecutionException.class)
+                        .cause()
+                        .isInstanceOfSatisfying(PaymentAlreadyExistsException.class, conflict ->
+                                assertThat(conflict.details()).containsEntry("paymentId", created.id()));
             } finally {
-                start.countDown();
+                releaseFirst.countDown();
             }
-            assertThat(java.util.List.of(first.get(15, TimeUnit.SECONDS), second.get(15, TimeUnit.SECONDS)))
-                    .containsExactlyInAnyOrder("created", "conflict");
         }
         assertThat(countPayments(order.id())).isEqualTo(1);
     }
@@ -207,6 +221,29 @@ class OrderPaymentIntegrationTests {
 
     private long countPayments(UUID orderId) {
         return jdbc.queryForObject("select count(*) from payments where order_id = ?", Long.class, orderId);
+    }
+
+    // 실행 순서를 sleep으로 가정하지 않는다. 다른 세션에 막힌 DB 세션이 실제로 생길 때까지 상태를 확인한다.
+    private boolean awaitBlockedSessions(long expected) throws InterruptedException {
+        var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (System.nanoTime() < deadline) {
+            var blocked = jdbc.queryForObject("""
+                    select count(*) from pg_stat_activity
+                    where datname = current_database() and cardinality(pg_blocking_pids(pid)) > 0
+                    """, Long.class);
+            if (blocked == expected) return true;
+            TimeUnit.MILLISECONDS.sleep(20);
+        }
+        return false;
+    }
+
+    private static void await(CountDownLatch latch) {
+        try {
+            if (!latch.await(30, TimeUnit.SECONDS)) throw new IllegalStateException("latch timeout");
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(exception);
+        }
     }
 
     // 예외 타입만 확인하면 다른 제약이 대신 막아도 통과한다. 실제로 위반한 제약 이름까지 확인한다.
