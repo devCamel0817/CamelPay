@@ -3,6 +3,7 @@ package com.camelpay;
 import com.camelpay.order.application.OrderService;
 import com.camelpay.payment.application.PaymentAlreadyExistsException;
 import com.camelpay.payment.application.PaymentService;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -162,26 +163,40 @@ class OrderPaymentIntegrationTests {
     void databaseRejectsDuplicateAndMismatchedOrderSnapshots() {
         var order = orders.create(UUID.randomUUID(), "buyer-1", 100_000);
         var payment = payments.create(order.id());
-        assertThatThrownBy(() -> jdbc.update("""
+
+        assertViolates("uq_payments_order_id", () -> jdbc.update("""
                 insert into payments
                 (id, order_id, merchant_id, requested_amount, currency, approved_amount,
                  canceled_amount, status, version, created_at)
                 select ?, order_id, merchant_id, requested_amount, currency, approved_amount,
                        canceled_amount, status, version, created_at from payments where id = ?
-                """, UUID.randomUUID(), payment.id()))
-                .isInstanceOf(DataIntegrityViolationException.class);
-        assertThatThrownBy(() -> jdbc.update("update payments set requested_amount = 1 where id = ?", payment.id()))
-                .isInstanceOf(DataIntegrityViolationException.class);
-        assertThatThrownBy(() -> jdbc.update("update payments set merchant_id = ? where id = ?", UUID.randomUUID(), payment.id()))
-                .isInstanceOf(DataIntegrityViolationException.class);
-        assertThatThrownBy(() -> jdbc.update("update payments set canceled_amount = 1 where id = ?", payment.id()))
-                .isInstanceOf(DataIntegrityViolationException.class);
-        assertThatThrownBy(() -> jdbc.update("update payments set order_id = ? where id = ?", UUID.randomUUID(), payment.id()))
-                .isInstanceOf(DataIntegrityViolationException.class);
-        assertThatThrownBy(() -> jdbc.update("update orders set order_amount = 0 where id = ?", order.id()))
-                .isInstanceOf(DataIntegrityViolationException.class);
-        assertThatThrownBy(() -> jdbc.update("delete from orders where id = ?", order.id()))
-                .isInstanceOf(DataIntegrityViolationException.class);
+                """, UUID.randomUUID(), payment.id()));
+        assertViolates("fk_payments_order_snapshot",
+                () -> jdbc.update("update payments set requested_amount = 1 where id = ?", payment.id()));
+        assertViolates("fk_payments_order_snapshot",
+                () -> jdbc.update("update payments set merchant_id = ? where id = ?", UUID.randomUUID(), payment.id()));
+        assertViolates("fk_payments_order_snapshot",
+                () -> jdbc.update("update payments set order_id = ? where id = ?", UUID.randomUUID(), payment.id()));
+        // 결제가 복사한 주문 계약은 주문 쪽에서도 바꾸거나 지울 수 없다. 금액은 CHECK를 통과하는 값으로 바꾼다.
+        assertViolates("fk_payments_order_snapshot",
+                () -> jdbc.update("update orders set order_amount = 200000 where id = ?", order.id()));
+        assertViolates("fk_payments_order_snapshot",
+                () -> jdbc.update("delete from orders where id = ?", order.id()));
+    }
+
+    @Test
+    void databaseRejectsImpossibleAmountsAndPaymentStates() {
+        var order = orders.create(UUID.randomUUID(), "buyer-1", 100_000);
+        var payment = payments.create(order.id());
+
+        assertViolates("ck_orders_positive_amount",
+                () -> jdbc.update("update orders set order_amount = 0 where id = ?", order.id()));
+        // PostgreSQL은 CHECK를 이름순으로 검사한다. 이 변경은 ck_payments_state도 위반하지만 취소 한도가 먼저 보고된다.
+        assertViolates("ck_payments_canceled_amount",
+                () -> jdbc.update("update payments set canceled_amount = 1 where id = ?", payment.id()));
+        // 금액 CHECK는 모두 통과하고 상태와 금액의 조합만 틀린 변경이다.
+        assertViolates("ck_payments_state",
+                () -> jdbc.update("update payments set status = 'APPROVED' where id = ?", payment.id()));
     }
 
     @Test
@@ -192,5 +207,13 @@ class OrderPaymentIntegrationTests {
 
     private long countPayments(UUID orderId) {
         return jdbc.queryForObject("select count(*) from payments where order_id = ?", Long.class, orderId);
+    }
+
+    // 예외 타입만 확인하면 다른 제약이 대신 막아도 통과한다. 실제로 위반한 제약 이름까지 확인한다.
+    private static void assertViolates(String constraint, ThrowingCallable statement) {
+        assertThatThrownBy(statement)
+                .isInstanceOf(DataIntegrityViolationException.class)
+                .rootCause()
+                .hasMessageContaining("\"" + constraint + "\"");
     }
 }

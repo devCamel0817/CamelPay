@@ -30,7 +30,7 @@ PG 응답이 유실되거나 같은 요청이 동시에 들어와도 **돈이 �
 
 ## 현재 구현에서 검증한 것
 
-통합 테스트는 Testcontainers로 띄운 PostgreSQL 18.6에서 실행합니다. DB 제약과 잠금을 H2나 Repository mock으로 대신 검증하지 않습니다.
+통합 테스트는 Testcontainers로 띄운 PostgreSQL 18.6에서 실행합니다. DB 제약과 잠금을 H2나 Repository mock으로 대신 검증하지 않습니다. 제약 테스트는 예외 종류가 아니라 실제로 위반한 제약 이름까지 확인하므로, 다른 제약이 대신 막아 준 경우를 통과로 착각하지 않습니다.
 
 | 상황 | 막지 않으면 | 막는 장치 | 테스트 |
 |---|---|---|---|
@@ -38,7 +38,8 @@ PG 응답이 유실되거나 같은 요청이 동시에 들어와도 **돈이 �
 | 같은 주문으로 결제를 다시 생성 (최초 응답 유실 후 재요청 포함) | 중복 결제, 클라이언트가 기존 결제를 찾지 못함 | 기존 결제 확인 후 409와 기존 `paymentId` 반환 | `createsPaymentFromStoredOrderAndRejectsDuplicate` |
 | 클라이언트가 결제 금액을 함께 보냄 | 결제 금액 변조 | 요청은 `orderId`만 허용하고 정의되지 않은 필드는 400, 금액은 서버의 주문에서 복사 | `doesNotAcceptClientSuppliedPaymentAmount` |
 | 소수 금액이나 long 범위를 넘는 금액 | 반올림·오버플로 | 실수를 정수로 변환하지 않고 역직렬화 단계에서 400 | `rejectsFractionalAndOverflowingAmounts` |
-| 앱을 거치지 않은 SQL로 결제의 주문·판매자·금액 변경, 취소액 초과, 중복 삽입, 결제가 있는 주문 삭제 | 주문과 결제의 계약 불일치 | 복합 FK, CHECK, 유일 제약 | `databaseRejectsDuplicateAndMismatchedOrderSnapshots` |
+| 앱을 거치지 않은 SQL로 결제 중복 삽입, 결제의 주문·판매자·금액 변경, 결제가 있는 주문의 금액 변경·삭제 | 주문과 결제의 계약 불일치 | `payments.order_id` 유일 제약, 복합 FK의 `ON UPDATE/DELETE RESTRICT` | `databaseRejectsDuplicateAndMismatchedOrderSnapshots` |
+| 앱을 거치지 않은 SQL로 0원 주문, 승인액을 넘는 취소액, 금액과 맞지 않는 결제 상태 저장 | 불가능한 금액·상태가 저장됨 | 금액 CHECK, 상태·금액 조합 CHECK(`ck_payments_state`) | `databaseRejectsImpossibleAmountsAndPaymentStates` |
 | 검증을 통과한 뒤 도메인 인자 오류나 예상하지 못한 제약 위반이 발생 | 버그가 400·409로 보이거나 내부 메시지가 노출됨 | 500 `INTERNAL_ERROR`로 응답하고 원인은 서버 로그에만 기록 | `ApiExceptionHandlerTests` |
 
 - 통합 테스트: [OrderPaymentIntegrationTests](src/test/java/com/camelpay/OrderPaymentIntegrationTests.java)
