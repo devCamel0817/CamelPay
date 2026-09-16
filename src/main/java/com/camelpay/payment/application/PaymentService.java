@@ -26,7 +26,10 @@ public class PaymentService {
     public PaymentView create(UUID orderId) {
         if (orderId == null) throw new IllegalArgumentException("주문 ID가 필요합니다.");
         var order = orders.lockForPaymentCreation(orderId);
-        if (payments.existsByOrderId(orderId)) throw new PaymentAlreadyExistsException(orderId);
+        var existingPaymentId = payments.findIdByOrderId(orderId);
+        if (existingPaymentId.isPresent()) {
+            throw new PaymentAlreadyExistsException(orderId, existingPaymentId.get());
+        }
         var payment = Payment.create(order.orderId(), order.merchantId(), order.amount(), order.currency(), clock.instant());
         return PaymentView.from(payments.save(payment));
     }

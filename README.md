@@ -35,12 +35,14 @@ PG 응답이 유실되거나 같은 요청이 동시에 들어와도 **돈이 �
 | 상황 | 막지 않으면 | 막는 장치 | 테스트 |
 |---|---|---|---|
 | 같은 주문의 결제 생성 요청이 동시에 들어옴 | 주문 하나에 결제 두 건 | 주문 행 `FOR UPDATE` 잠금, `payments.order_id` 유일 제약 | `concurrentCreationCommitsExactlyOnePayment` |
-| 같은 주문으로 결제를 다시 생성 | 중복 결제 | 기존 결제 확인 후 409 | `createsPaymentFromStoredOrderAndRejectsDuplicate` |
+| 같은 주문으로 결제를 다시 생성 (최초 응답 유실 후 재요청 포함) | 중복 결제, 클라이언트가 기존 결제를 찾지 못함 | 기존 결제 확인 후 409와 기존 `paymentId` 반환 | `createsPaymentFromStoredOrderAndRejectsDuplicate` |
 | 클라이언트가 결제 금액을 함께 보냄 | 결제 금액 변조 | 요청은 `orderId`만 허용하고 정의되지 않은 필드는 400, 금액은 서버의 주문에서 복사 | `doesNotAcceptClientSuppliedPaymentAmount` |
 | 소수 금액이나 long 범위를 넘는 금액 | 반올림·오버플로 | 실수를 정수로 변환하지 않고 역직렬화 단계에서 400 | `rejectsFractionalAndOverflowingAmounts` |
 | 앱을 거치지 않은 SQL로 결제의 주문·판매자·금액 변경, 취소액 초과, 중복 삽입, 결제가 있는 주문 삭제 | 주문과 결제의 계약 불일치 | 복합 FK, CHECK, 유일 제약 | `databaseRejectsDuplicateAndMismatchedOrderSnapshots` |
+| 검증을 통과한 뒤 도메인 인자 오류나 예상하지 못한 제약 위반이 발생 | 버그가 400·409로 보이거나 내부 메시지가 노출됨 | 500 `INTERNAL_ERROR`로 응답하고 원인은 서버 로그에만 기록 | `ApiExceptionHandlerTests` |
 
 - 통합 테스트: [OrderPaymentIntegrationTests](src/test/java/com/camelpay/OrderPaymentIntegrationTests.java)
+- 오류 응답 테스트: [ApiExceptionHandlerTests](src/test/java/com/camelpay/infrastructure/web/ApiExceptionHandlerTests.java)
 - 도메인 단위 테스트: [OrderTest](src/test/java/com/camelpay/order/domain/OrderTest.java), [PaymentTest](src/test/java/com/camelpay/payment/domain/PaymentTest.java)
 
 ### 결제 생성의 동시성 제어
@@ -126,7 +128,7 @@ sequenceDiagram
 
 ## 설계 결정 (ADR)
 
-ADR마다 검토한 대안과 trade-off를 함께 기록했습니다. 0001~0005는 전체 설계안이고, 0006은 현재 구현에 적용한 결정입니다.
+ADR마다 검토한 대안과 trade-off를 함께 기록했습니다. 0001~0005는 전체 설계안이고, 0006·0007은 현재 구현에 적용한 결정입니다.
 
 | ADR | 결정 | 상태 |
 |---|---|---|
@@ -136,6 +138,7 @@ ADR마다 검토한 대안과 trade-off를 함께 기록했습니다. 0001~0005�
 | [0004](docs/adr/0004-idempotency-and-recovery.md) | 내구성 있는 접수, UNKNOWN 복구, 결제별 직렬화 | Proposed |
 | [0005](docs/adr/0005-reconciliation-and-settlement.md) | 대사 기반 지급 가능 전환과 원장 기반 정산 | Proposed |
 | [0006](docs/adr/0006-order-payment-creation-and-database.md) | PostgreSQL 개발·테스트 환경과 Order·Payment 생성 계약 | Accepted |
+| [0007](docs/adr/0007-failure-classification-and-error-response.md) | HTTP를 모르는 실패 분류와 `code`를 포함한 오류 응답 계약 | Accepted |
 
 초기 MSA, Kafka, 분산 Saga, 전체 Event Sourcing은 의도적으로 도입하지 않았습니다. 결제 확정과 원장 게시에는 강한 일관성이 필요하므로 단일 PostgreSQL의 로컬 트랜잭션을 사용합니다. ([ADR-0001](docs/adr/0001-modular-monolith.md))
 
@@ -197,16 +200,38 @@ Testcontainers가 PostgreSQL 18.6을 임의 포트의 별도 컨테이너로 실
 
 | API | 성공 | 오류 |
 |---|---|---|
-| `POST /api/orders` | 201 + Order + Location | 400 입력 오류 |
-| `GET /api/orders/{id}` | 200 + Order | 400 ID 형식 오류, 404 없음 |
-| `POST /api/payments` | 201 + READY Payment + Location | 400 입력 오류, 404 주문 없음, 409 이미 생성됨 |
-| `GET /api/payments/{id}` | 200 + Payment | 400 ID 형식 오류, 404 없음 |
+| `POST /api/orders` | 201 + Order + Location | 400 `INVALID_REQUEST` |
+| `GET /api/orders/{id}` | 200 + Order | 400 `INVALID_REQUEST`, 404 `ORDER_NOT_FOUND` |
+| `POST /api/payments` | 201 + READY Payment + Location | 400 `INVALID_REQUEST`, 404 `ORDER_NOT_FOUND`, 409 `PAYMENT_ALREADY_EXISTS` |
+| `GET /api/payments/{id}` | 200 + Payment | 400 `INVALID_REQUEST`, 404 `PAYMENT_NOT_FOUND` |
 
 - 주문 요청: `merchantId`(UUID), `buyerRef`(공백이 아닌 1~100자), `amount`(양의 정수). 통화는 서버에서 KRW로 고정합니다.
 - 결제 요청: `orderId`만 받습니다. 금액·판매자 등 정의되지 않은 필드를 넣으면 400입니다.
 - 결제 생성 시 `requestedAmount`는 주문 금액이며 `approvedAmount`, `canceledAmount`, `remainingAmount`는 모두 0입니다. 생성은 승인이 아닙니다.
-- 같은 주문의 결제 재생성은 409입니다. 승인 API의 멱등키 계약과는 별개이며, 최초 응답이 유실되어 재요청해도 중복 결제를 만들지 않습니다.
-- 애플리케이션이 처리하는 오류(400·404·409)는 HTTP Problem Detail 형식입니다. 405·415 같은 프레임워크 오류는 아직 Spring Boot 기본 오류 형식으로 응답합니다.
+- 같은 주문의 결제 재생성은 409입니다. 승인 API의 멱등키 계약과는 별개이며, 최초 응답이 유실되어 재요청해도 중복 결제를 만들지 않습니다. 409 응답의 `paymentId`로 기존 결제를 조회합니다.
+
+### 오류 응답
+
+모든 오류는 HTTP Problem Detail(RFC 9457) 형식이며 클라이언트가 분기에 사용하는 `code`를 포함합니다. `detail`은 사람이 읽는 설명이므로 분기에 사용하지 않습니다. ([ADR-0007](docs/adr/0007-failure-classification-and-error-response.md))
+
+```json
+{
+  "status": 409,
+  "title": "Conflict",
+  "detail": "이미 결제가 생성된 주문입니다: <orderId>",
+  "instance": "/api/payments",
+  "code": "PAYMENT_ALREADY_EXISTS",
+  "paymentId": "<기존 결제 ID>"
+}
+```
+
+| code | HTTP | 의미 |
+|---|---|---|
+| `INVALID_REQUEST` | 400 | 필드 검증 실패, 읽을 수 없는 본문, 정의되지 않은 필드, 잘못된 UUID |
+| `ORDER_NOT_FOUND`, `PAYMENT_NOT_FOUND` | 404 | 요청한 주문·결제가 없음 |
+| `PAYMENT_ALREADY_EXISTS` | 409 | 주문에 결제가 이미 있음. 기존 `paymentId` 포함 |
+| `METHOD_NOT_ALLOWED`, `UNSUPPORTED_MEDIA_TYPE`, `NOT_FOUND` 등 | 405·415·404 등 | Spring MVC가 거절한 요청. code는 HTTP 상태 이름 |
+| `INTERNAL_ERROR` | 500 | 처리되지 않은 오류. 내부 메시지는 응답하지 않고 서버 로그에 기록 |
 
 <details>
 <summary>PowerShell 호출 예시</summary>

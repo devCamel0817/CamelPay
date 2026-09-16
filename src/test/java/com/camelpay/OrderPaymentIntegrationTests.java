@@ -64,11 +64,18 @@ class OrderPaymentIntegrationTests {
                 .andExpect(jsonPath("$.remainingAmount").value(0))
                 .andReturn();
 
-        mvc.perform(get(result.getResponse().getHeader("Location")))
+        var location = result.getResponse().getHeader("Location");
+        var paymentId = location.substring(location.lastIndexOf('/') + 1);
+
+        mvc.perform(get(location))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.orderId").value(order.id().toString()));
+        // 최초 응답을 잃은 클라이언트가 기존 결제를 찾을 수 있어야 한다.
         mvc.perform(post("/api/payments").contentType("application/json").content(request))
-                .andExpect(status().isConflict());
+                .andExpect(status().isConflict())
+                .andExpect(content().contentTypeCompatibleWith("application/problem+json"))
+                .andExpect(jsonPath("$.code").value("PAYMENT_ALREADY_EXISTS"))
+                .andExpect(jsonPath("$.paymentId").value(paymentId));
         assertThat(countPayments(order.id())).isEqualTo(1);
     }
 
@@ -78,7 +85,8 @@ class OrderPaymentIntegrationTests {
         mvc.perform(post("/api/payments").contentType("application/json").content("""
                 {"orderId":"%s","requestedAmount":1}
                 """.formatted(order.id())))
-                .andExpect(status().isBadRequest());
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
         assertThat(countPayments(order.id())).isZero();
     }
 
@@ -87,17 +95,28 @@ class OrderPaymentIntegrationTests {
         mvc.perform(post("/api/orders").contentType("application/json").content("""
                 {"merchantId":"%s","buyerRef":"buyer-1","amount":0}
                 """.formatted(UUID.randomUUID())))
-                .andExpect(status().isBadRequest());
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
         mvc.perform(post("/api/orders").contentType("application/json").content("{}"))
-                .andExpect(status().isBadRequest());
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
         mvc.perform(post("/api/payments").contentType("application/json").content("{}"))
-                .andExpect(status().isBadRequest());
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+        mvc.perform(get("/api/payments/not-a-uuid"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
         mvc.perform(post("/api/payments").contentType("application/json").content("""
                 {"orderId":"%s"}
                 """.formatted(UUID.randomUUID())))
-                .andExpect(status().isNotFound());
-        mvc.perform(get("/api/orders/" + UUID.randomUUID())).andExpect(status().isNotFound());
-        mvc.perform(get("/api/payments/" + UUID.randomUUID())).andExpect(status().isNotFound());
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("ORDER_NOT_FOUND"));
+        mvc.perform(get("/api/orders/" + UUID.randomUUID()))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("ORDER_NOT_FOUND"));
+        mvc.perform(get("/api/payments/" + UUID.randomUUID()))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("PAYMENT_NOT_FOUND"));
     }
 
     @Test
@@ -135,7 +154,8 @@ class OrderPaymentIntegrationTests {
         mvc.perform(post("/api/orders").contentType("application/json").content("""
                 {"merchantId":"%s","buyerRef":"buyer-1","amount":%s}
                 """.formatted(UUID.randomUUID(), amount)))
-                .andExpect(status().isBadRequest());
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
     }
 
     @Test
