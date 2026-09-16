@@ -1,25 +1,169 @@
 # CamelPay
 
-Java 21 / Spring Boot 기반 결제·정산 코어 학습 프로젝트입니다.
+PG 응답이 유실되거나 같은 요청이 동시에 들어와도 **돈이 두 번 움직이거나 원장이 어긋나지 않는** 결제 코어를 목표로 하는 학습 프로젝트입니다. 결제·원장·대사·정산을 설계하고 단계별로 구현하며, 각 단계의 정확성은 실제 PostgreSQL에서 경쟁·장애 상황을 재현한 테스트로 확인합니다.
 
-## 현재 구현 범위
+`Java 21` `Spring Boot 4.1` `Spring MVC` `JPA` `PostgreSQL 18` `Flyway` `Testcontainers`
 
-- Order 생성·조회, 주문 스냅샷을 사용한 READY Payment 생성·조회
-- 주문당 Payment 하나: 생성 시 주문 행 잠금 + DB 유일 제약
-- Flyway V1, 실제 PostgreSQL 기반 API·저장·동시 생성 테스트
-- 브라우저에서 주문·결제 생성과 ID 조회, 요청·응답 기록을 확인하는 간단한 화면
-- 승인·취소·PaymentTransaction·원장·멱등키·대사·정산은 다음 구현 범위입니다.
+> **현재 상태 (2026-09-16):** 주문과 READY 결제의 생성·조회까지 구현했습니다. 승인·취소·원장·멱등성·장애복구는 설계를 마쳤고 다음 구현 대상입니다. 아래 문서는 구현한 내용과 설계를 구분해 표시합니다.
 
-현재 HTTP API는 인증 없는 로컬 학습용으로 `127.0.0.1`에 바인딩합니다. merchantId는 주문 생성용 입력값이며 인증된 판매자 신원을 뜻하지 않습니다. 실제 서비스에 공개하기 전 인증과 판매자별 접근 제어가 필요합니다.
+## 풀려는 문제
 
-## 개발 DB 실행
+| 문제 | 단순하게 만들면 생기는 사고 | CamelPay의 접근 |
+|---|---|---|
+| 중복 요청 | 네트워크 재전송이나 동시 요청마다 승인·취소가 한 번 더 실행됨 | 논리적 작업 하나를 한 행으로 저장하고 멱등키와 DB 유일 제약으로 재실행을 막음 |
+| 결과 불명 | PG는 승인했는데 응답이 유실되어 실패로 처리하고 다시 승인함 | 타임아웃을 실패로 보지 않고 UNKNOWN으로 남긴 뒤 같은 작업을 조회·웹훅·대사로 확정 |
+| 금액 근거 부족 | 결제 테이블의 숫자만 바꿔서 취소·정산 금액의 근거가 사라짐 | 결제 확정과 같은 로컬 트랜잭션에서 수정할 수 없는 복식 원장을 게시 |
+| 정산 후 취소 | 과거 정산 명세를 고치거나 음수 지급이 생김 | 확정 명세는 그대로 두고 다음 정산에서 차감·이월 |
 
-Java 21과 실행 중인 Docker Desktop(Linux engine)이 필요합니다. 터미널의 JAVA_HOME과 IntelliJ Gradle JVM도 Java 21로 맞춥니다.
+## 구현 현황
+
+[도메인 설계](docs/domain-design.md)의 구현 순서를 따릅니다. 외부 호출이 있는 결제 흐름은 3단계의 멱등성과 복구까지 갖춰야 완료로 봅니다.
+
+| 단계 | 범위 | 상태 |
+|---|---|---|
+| 1 | Order·Payment 생성, 불변식, DB 제약 | **완료** |
+| 1 | PaymentTransaction, 가짜 PG 계약 | 다음 작업 |
+| 2 | 승인·취소·부분취소와 같은 트랜잭션의 원장 게시 | 설계 완료 |
+| 3 | 멱등키, outbox/inbox, UNKNOWN 복구, 동시성 검증 | 설계 완료 |
+| 4 | 거래·내부 원장 대사, 운영 재처리 | 설계 완료 |
+| 5 | 지급 가능 전환, 정산 명세·예약, 모의 지급 | 설계 완료 |
+
+## 현재 구현에서 검증한 것
+
+통합 테스트는 Testcontainers로 띄운 PostgreSQL 18.6에서 실행합니다. DB 제약과 잠금을 H2나 Repository mock으로 대신 검증하지 않습니다.
+
+| 상황 | 막지 않으면 | 막는 장치 | 테스트 |
+|---|---|---|---|
+| 같은 주문의 결제 생성 요청이 동시에 들어옴 | 주문 하나에 결제 두 건 | 주문 행 `FOR UPDATE` 잠금, `payments.order_id` 유일 제약 | `concurrentCreationCommitsExactlyOnePayment` |
+| 같은 주문으로 결제를 다시 생성 | 중복 결제 | 기존 결제 확인 후 409 | `createsPaymentFromStoredOrderAndRejectsDuplicate` |
+| 클라이언트가 결제 금액을 함께 보냄 | 결제 금액 변조 | 요청은 `orderId`만 허용하고 정의되지 않은 필드는 400, 금액은 서버의 주문에서 복사 | `doesNotAcceptClientSuppliedPaymentAmount` |
+| 소수 금액이나 long 범위를 넘는 금액 | 반올림·오버플로 | 실수를 정수로 변환하지 않고 역직렬화 단계에서 400 | `rejectsFractionalAndOverflowingAmounts` |
+| 앱을 거치지 않은 SQL로 결제의 주문·판매자·금액 변경, 취소액 초과, 중복 삽입, 결제가 있는 주문 삭제 | 주문과 결제의 계약 불일치 | 복합 FK, CHECK, 유일 제약 | `databaseRejectsDuplicateAndMismatchedOrderSnapshots` |
+
+- 통합 테스트: [OrderPaymentIntegrationTests](src/test/java/com/camelpay/OrderPaymentIntegrationTests.java)
+- 도메인 단위 테스트: [OrderTest](src/test/java/com/camelpay/order/domain/OrderTest.java), [PaymentTest](src/test/java/com/camelpay/payment/domain/PaymentTest.java)
+
+### 결제 생성의 동시성 제어
+
+결제 생성 시점에는 잠글 Payment 행이 아직 없으므로 생성하는 동안에만 Order 행을 잠급니다.
+
+```mermaid
+sequenceDiagram
+    participant A as 요청 A
+    participant B as 요청 B
+    participant DB as PostgreSQL
+    A->>DB: 주문 행 SELECT ... FOR UPDATE
+    B->>DB: 주문 행 SELECT ... FOR UPDATE (A의 커밋까지 대기)
+    A->>DB: 결제 없음 확인, READY 결제 저장, 커밋
+    DB-->>B: 잠금 획득
+    B->>DB: 결제 존재 확인 (READ COMMITTED이므로 A의 커밋이 보임)
+    B-->>B: 409 Conflict
+```
+
+잠금과 별도로 `payments.order_id` 유일 제약이 DB에서 중복 저장을 막습니다. 이후 승인·취소는 Payment 행을 잠그며, Payment 잠금 뒤에 Order를 잠그는 역순 경로는 만들지 않습니다. ([ADR-0006](docs/adr/0006-order-payment-creation-and-database.md))
+
+### 주문 계약을 DB에서 고정
+
+결제는 주문의 판매자·금액·통화를 복사합니다. 복사본이 원본과 같다는 것을 애플리케이션 코드에만 맡기지 않고 복합 FK로 강제합니다.
+
+```sql
+-- orders
+CONSTRAINT uq_orders_payment_snapshot UNIQUE (id, merchant_id, order_amount, currency)
+
+-- payments
+CONSTRAINT fk_payments_order_snapshot
+    FOREIGN KEY (order_id, merchant_id, requested_amount, currency)
+    REFERENCES orders (id, merchant_id, order_amount, currency)
+    ON UPDATE RESTRICT ON DELETE RESTRICT
+```
+
+상태와 금액의 조합도 `ck_payments_state` CHECK로 제한합니다. 예를 들어 READY는 승인·취소액이 0이어야 하고, CANCELED는 취소액이 승인액과 같아야 합니다. 전체 스키마는 [V1 마이그레이션](src/main/resources/db/migration/V1__create_orders_and_payments.sql)에 있습니다.
+
+## 다음 구현: 승인·취소의 3단계 처리 (설계)
+
+PG 호출과 DB 커밋은 하나의 원자적 트랜잭션으로 묶을 수 없습니다. 그래서 요청 접수(T1), 외부 호출, 결과 확정(T2)을 분리합니다. **이 절은 설계이며 아직 구현하지 않았습니다.**
+
+```mermaid
+sequenceDiagram
+    participant C as 클라이언트
+    participant API as CamelPay API
+    participant DB as PostgreSQL
+    participant W as 실행 작업자
+    participant PG as 가짜 PG
+
+    C->>API: 승인 요청 + 멱등키
+    API->>DB: T1 Payment 잠금, 멱등 레코드, 작업 PENDING, 활성 슬롯, 실행 outbox 저장
+    API-->>C: 202 Accepted + 작업 ID
+    W->>DB: outbox에서 작업 읽기
+    W->>PG: 저장된 작업 키와 금액으로 호출 (DB 트랜잭션 밖)
+    alt 성공
+        W->>DB: T2 작업 SUCCEEDED, Payment 금액·상태, 원장 분개, 멱등 결과를 한 트랜잭션으로 커밋
+    else 확정 거절
+        W->>DB: T2 작업 FAILED, Payment는 READY 유지, 원장 변경 없음
+    else 타임아웃 또는 일반적인 5xx
+        W->>DB: 작업 UNKNOWN, 활성 슬롯 유지
+        Note over W,PG: 조회·웹훅·대사로 같은 작업을 확정하고 새 승인 작업은 만들지 않음
+    end
+```
+
+- 타임아웃과 일반적인 5xx는 실패의 증거가 아닙니다. UNKNOWN인 동안 같은 결제의 후속 작업을 막습니다.
+- 결제별 진행 중 작업은 최대 하나입니다. 짧은 행 잠금과 부분 유일 인덱스를 함께 사용합니다.
+- 결제 확정과 원장 게시는 같은 로컬 트랜잭션입니다. 원장 게시가 실패하면 결제 확정도 함께 롤백합니다.
+- 같은 멱등키로 같은 요청을 보내면 기존 진행 상태나 최종 결과를 반환하고, 같은 키로 다른 요청을 보내면 409를 반환합니다.
+
+### 금액과 원장 예시 (설계)
+
+100,000원 승인 → 30,000원 부분취소 → 잔액 70,000원 취소:
+
+| 단계 | Payment | 작업 | 원장 분개 |
+|---|---|---|---|
+| 승인 성공 | APPROVED, 승인 100,000 / 취소 0 | APPROVAL 100,000 SUCCEEDED | 차변 PG_CLEARING 100,000 / 대변 MERCHANT_PENDING 100,000 |
+| 부분취소 성공 | PARTIALLY_CANCELED, 취소 30,000 / 잔액 70,000 | CANCEL 30,000 SUCCEEDED | 차변 MERCHANT_PENDING 30,000 / 대변 PG_CLEARING 30,000 |
+| 잔액 취소 성공 | CANCELED, 취소 100,000 / 잔액 0 | CANCEL 70,000 SUCCEEDED | 차변 MERCHANT_PENDING 70,000 / 대변 PG_CLEARING 70,000 |
+| 같은 멱등키로 재요청 | 변경 없음 | 기존 결과 반환 | 추가 없음 |
+
+주문 원금은 취소 후에도 100,000원입니다. 분개는 게시 후 수정·삭제하지 않으며, 정정이 필요하면 원분개를 참조하는 역분개를 추가합니다. 계정, 대사, 정산, 장애복구 규칙은 [도메인 설계](docs/domain-design.md)에 있습니다.
+
+## 설계 결정 (ADR)
+
+ADR마다 검토한 대안과 trade-off를 함께 기록했습니다. 0001~0005는 전체 설계안이고, 0006은 현재 구현에 적용한 결정입니다.
+
+| ADR | 결정 | 상태 |
+|---|---|---|
+| [0001](docs/adr/0001-modular-monolith.md) | 단일 DB의 modular monolith와 선택적 비동기 처리 | Proposed |
+| [0002](docs/adr/0002-payment-and-transaction.md) | 주문당 Payment 하나, 작업마다 PaymentTransaction | Proposed |
+| [0003](docs/adr/0003-ledger.md) | 현재 상태 + 불변 복식 보조원장 | Proposed |
+| [0004](docs/adr/0004-idempotency-and-recovery.md) | 내구성 있는 접수, UNKNOWN 복구, 결제별 직렬화 | Proposed |
+| [0005](docs/adr/0005-reconciliation-and-settlement.md) | 대사 기반 지급 가능 전환과 원장 기반 정산 | Proposed |
+| [0006](docs/adr/0006-order-payment-creation-and-database.md) | PostgreSQL 개발·테스트 환경과 Order·Payment 생성 계약 | Accepted |
+
+초기 MSA, Kafka, 분산 Saga, 전체 Event Sourcing은 의도적으로 도입하지 않았습니다. 결제 확정과 원장 게시에는 강한 일관성이 필요하므로 단일 PostgreSQL의 로컬 트랜잭션을 사용합니다. ([ADR-0001](docs/adr/0001-modular-monolith.md))
+
+새 결정이 이전 결정을 바꾸면 기존 문서를 삭제하지 않고 Superseded와 후속 ADR 링크를 기록합니다.
+
+## 실행 방법
+
+Java 21과 실행 중인 Docker Desktop(Linux engine)이 필요합니다. 터미널의 JAVA_HOME과 IntelliJ의 Gradle JVM도 Java 21로 맞춥니다. macOS/Linux에서는 `.\gradlew.bat` 대신 `./gradlew`를 사용합니다.
+
+### 로컬 실행
 
 ```powershell
 docker compose up -d --wait postgres
 .\gradlew.bat bootRun --args="--spring.profiles.active=local"
 ```
+
+별도 DB 생성은 필요하지 않습니다. 컨테이너가 DB를 만들고, 애플리케이션 시작 때 Flyway가 테이블을 생성합니다. API는 `http://127.0.0.1:8080`에서 응답합니다.
+
+### 테스트
+
+```powershell
+.\gradlew.bat test
+```
+
+Testcontainers가 PostgreSQL 18.6을 임의 포트의 별도 컨테이너로 실행합니다. 개발 DB를 켤 필요가 없고 개발 데이터를 사용하거나 지우지 않습니다. 최초 실행에는 Gradle 의존성과 Docker 이미지 다운로드가 필요할 수 있습니다.
+
+<details>
+<summary>개발 DB 접속 정보와 설정</summary>
 
 | 항목 | 로컬 기본값 |
 |---|---|
@@ -27,37 +171,45 @@ docker compose up -d --wait postgres
 | 호스트 / 포트 | `localhost:15432` |
 | DB / 사용자 | `camelpay` / `camelpay` |
 | 개발용 비밀번호 | `camelpay_local` |
-| API | `http://127.0.0.1:8080` |
 
-DBeaver 또는 IntelliJ의 PostgreSQL 연결에도 위 값을 사용합니다. 별도 DB 생성은 필요하지 않습니다. 컨테이너가 DB를 만들고 애플리케이션 시작 때 Flyway가 테이블을 생성합니다.
-
+- DBeaver나 IntelliJ의 PostgreSQL 연결에도 위 값을 사용합니다.
 - 개발 데이터는 Compose의 `postgres_data` named volume에 보존합니다. `docker compose stop`으로 종료해도 데이터가 남습니다.
 - PostgreSQL 18의 데이터 볼륨은 `/var/lib/postgresql`에 마운트합니다.
-- 비밀번호는 `CAMELPAY_DB_PASSWORD` 환경변수로 변경할 수 있습니다. 이미 초기화한 볼륨의 DB 비밀번호는 환경변수만 바꿔도 변경되지 않습니다.
-- 별도 DB에는 `CAMELPAY_DB_URL`, `CAMELPAY_DB_USER`, `CAMELPAY_DB_PASSWORD`를 설정하고 local 프로필을 사용합니다.
+- 비밀번호는 `CAMELPAY_DB_PASSWORD` 환경변수로 바꿀 수 있습니다. 이미 초기화한 볼륨의 DB 비밀번호는 환경변수만 바꿔서는 변경되지 않습니다.
+- 다른 DB를 사용하려면 `CAMELPAY_DB_URL`, `CAMELPAY_DB_USER`, `CAMELPAY_DB_PASSWORD`를 설정하고 local 프로필로 실행합니다.
 - 스키마 변경은 `src/main/resources/db/migration`에 후속 마이그레이션을 추가합니다. JPA는 `ddl-auto=validate`로 매핑만 검사합니다.
 
-## 브라우저에서 직접 사용하기
+</details>
 
-서버 실행 후 **http://localhost:8080/** 에 접속합니다. 기존 서버가 실행 중이었다면 한 번 재시작하세요.
+### 브라우저 화면
 
-1. 예시 판매자·구매자와 금액을 확인하고 **주문 생성**을 누릅니다.
-2. 주문 ID가 자동 입력되면 **결제 생성**을 누릅니다. READY 상태, 요청 금액과 승인·취소 금액을 확인합니다.
-3. **결제 조회**로 DB의 상태를 다시 읽습니다. 기존 주문·결제 ID를 직접 입력해 조회할 수도 있습니다.
+서버 실행 후 **http://localhost:8080/** 에 접속합니다. Spring Boot가 정적 HTML/CSS/JavaScript로 제공하므로 Node.js나 별도 프론트 서버는 필요하지 않습니다.
+
+1. 판매자·구매자·금액을 확인하고 **주문 생성**을 누릅니다.
+2. 주문 ID가 자동으로 입력되면 **결제 생성**을 누르고 READY 상태와 금액을 확인합니다.
+3. **결제 조회**로 DB에 저장된 상태를 다시 읽습니다. 주문·결제 ID를 직접 입력해 조회할 수도 있습니다.
 4. 같은 주문으로 결제를 다시 생성하면 409 오류가 표시됩니다.
-5. 아래 **요청 · 응답 기록**을 펼치면 실제 HTTP 상태와 원문 JSON을 볼 수 있습니다.
+5. **요청 · 응답 기록**을 펼치면 실제 HTTP 상태와 원문 JSON을 볼 수 있습니다. 기록은 최근 12건만 보관하며 새로고침하면 사라집니다.
 
-화면은 Spring Boot의 정적 HTML/CSS/JavaScript로 제공하므로 별도 Node.js 설치나 프론트 서버가 필요 없습니다. 입력한 데이터는 실제 로컬 DB에 저장됩니다. 기록은 현재 페이지의 최근 12건만 보관하며 새로고침하면 사라집니다. 주문·결제 ID는 복사해 두면 다시 조회할 수 있습니다.
+금액은 JavaScript의 Number로 변환하지 않고 BigInt로 다뤄 long 정밀도를 유지합니다. POST 요청이 타임아웃되면 결과 미확인으로 안내하고 자동으로 재요청하지 않습니다.
 
-## 자동 테스트
+## API
 
-```powershell
-.\gradlew.bat test
-```
+| API | 성공 | 오류 |
+|---|---|---|
+| `POST /api/orders` | 201 + Order + Location | 400 입력 오류 |
+| `GET /api/orders/{id}` | 200 + Order | 400 ID 형식 오류, 404 없음 |
+| `POST /api/payments` | 201 + READY Payment + Location | 400 입력 오류, 404 주문 없음, 409 이미 생성됨 |
+| `GET /api/payments/{id}` | 200 + Payment | 400 ID 형식 오류, 404 없음 |
 
-Testcontainers가 PostgreSQL 18.6을 임의 포트의 별도 컨테이너로 실행합니다. 개발 DB를 켤 필요가 없고, 개발 데이터를 사용하거나 지우지 않습니다. 최초 실행에는 Gradle 의존성과 Docker 이미지 다운로드가 필요할 수 있습니다.
+- 주문 요청: `merchantId`(UUID), `buyerRef`(공백이 아닌 1~100자), `amount`(양의 정수). 통화는 서버에서 KRW로 고정합니다.
+- 결제 요청: `orderId`만 받습니다. 금액·판매자 등 정의되지 않은 필드를 넣으면 400입니다.
+- 결제 생성 시 `requestedAmount`는 주문 금액이며 `approvedAmount`, `canceledAmount`, `remainingAmount`는 모두 0입니다. 생성은 승인이 아닙니다.
+- 같은 주문의 결제 재생성은 409입니다. 승인 API의 멱등키 계약과는 별개이며, 최초 응답이 유실되어 재요청해도 중복 결제를 만들지 않습니다.
+- 애플리케이션이 처리하는 오류(400·404·409)는 HTTP Problem Detail 형식입니다. 405·415 같은 프레임워크 오류는 아직 Spring Boot 기본 오류 형식으로 응답합니다.
 
-## API 사용 예시
+<details>
+<summary>PowerShell 호출 예시</summary>
 
 서버가 실행 중인 상태에서 다른 PowerShell 터미널을 사용합니다.
 
@@ -76,33 +228,13 @@ $createdPayment = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8080/api
 Invoke-RestMethod -Uri "http://127.0.0.1:8080/api/payments/$($createdPayment.id)"
 ```
 
-| API | 성공 | 오류 |
-|---|---|---|
-| `POST /api/orders` | 201 + Order + Location | 400 입력 오류 |
-| `GET /api/orders/{id}` | 200 + Order | 400 ID 형식 오류, 404 없음 |
-| `POST /api/payments` | 201 + READY Payment + Location | 400 입력 오류, 404 주문 없음, 409 이미 생성됨 |
-| `GET /api/payments/{id}` | 200 + Payment | 400 ID 형식 오류, 404 없음 |
+</details>
 
-- 주문 요청: merchantId(UUID), buyerRef(공백이 아닌 1~100자), amount(양의 정수). 통화는 서버에서 KRW로 고정합니다.
-- 결제 요청: orderId만 받습니다. 요청에 금액·판매자 등 정의되지 않은 필드를 넣으면 400입니다.
-- 결제 생성 시 requestedAmount는 주문 금액이며 approvedAmount/canceledAmount/remainingAmount는 모두 0입니다. 생성은 승인이 아닙니다.
-- 동일 주문의 결제 재생성은 409입니다. 승인 API의 멱등키 계약과는 별개이며, 최초 응답 유실 시에도 중복 결제를 생성하지 않습니다.
-- 오류는 HTTP Problem Detail 형식으로 반환합니다.
+## 알려진 제한
 
-## 설계와 ADR
+- 인증이 없는 로컬 학습용 API이며 `127.0.0.1`에 바인딩합니다. `merchantId`는 주문 생성용 입력값일 뿐 인증된 판매자 신원이 아닙니다. 외부에 공개하기 전에 인증과 판매자별 접근 제어가 필요합니다.
+- 초기 범위는 KRW, 수수료 0, 가짜 PG와 모의 지급입니다. 실제 PG 연동, 다중 통화, 수수료·세금은 범위 밖입니다.
 
-- [도메인 설계](docs/domain-design.md)
-- [개발 가이드](AGENT.md)
+## 문서
 
-ADR 0001~0005는 **Proposed**인 전체 설계안입니다. 0006은 이번 Order·Payment 생성 구현에 적용한 DB와 API 계약입니다.
-
-| ADR | 결정 |
-|---|---|
-| [0001](docs/adr/0001-modular-monolith.md) | 단일 DB의 modular monolith와 선택적 비동기 처리 |
-| [0002](docs/adr/0002-payment-and-transaction.md) | 주문당 Payment 하나, 작업마다 PaymentTransaction |
-| [0003](docs/adr/0003-ledger.md) | 현재 상태 + 불변 복식 보조원장 |
-| [0004](docs/adr/0004-idempotency-and-recovery.md) | 내구성 있는 접수, UNKNOWN 복구, 결제별 직렬화 |
-| [0005](docs/adr/0005-reconciliation-and-settlement.md) | 대사 기반 지급 가능 전환과 원장 기반 정산 |
-| [0006](docs/adr/0006-order-payment-creation-and-database.md) | PostgreSQL 개발·테스트 환경과 Order·Payment 생성 계약 |
-
-새 결정이 이전 결정을 바꾸면 기존 문서를 삭제하지 않고 Superseded와 후속 ADR 링크를 기록한다.
+- [도메인 설계](docs/domain-design.md): 상태와 불변식, 트랜잭션 경계, 분개 규칙, 대사·정산, 장애복구 표
