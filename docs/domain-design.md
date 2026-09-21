@@ -1,7 +1,7 @@
 # CamelPay 도메인 모델과 시스템 경계
 
 - 작성일: 2026-09-15
-- 상태: 전체 목표 설계. 2026-09-16에 Order·READY Payment 생성·조회와 Flyway V1을 구현했다. 승인·취소·원장·대사·정산은 아직 미구현이다.
+- 상태: 전체 목표 설계. 2026-09-16에 Order·READY Payment 생성·조회와 Flyway V1을, 2026-09-22에 PaymentTransaction 저장 모델(Flyway V2)과 가짜 PG 계약을 구현했다. 승인·취소 유스케이스와 Payment 금액 변경, 원장·대사·정산은 아직 미구현이다.
 - 목적: 서비스 운영자 관점에서 결제·원장·대사·정산의 일관성과 장애복구를 학습한다.
 - KREAM Pay의 공개되지 않은 내부 구조를 가정하지 않는다. 아래는 CamelPay 자체 설계다.
 
@@ -421,7 +421,9 @@ JPA의 낙관적 version은 오래된 수정 검출을 보조한다. 금융 작�
 
 ## 12. 구현 순서
 
-현재 구현: 최소 주문 저장, 주문 계약 스냅샷을 사용한 READY Payment 생성, 조회 API, 생성 시 중복 방지와 DB 제약. 주문의 배송·구매확정 상태와 결제 요약 projection은 아직 구현하지 않았다. 생성 API·최초 생성 잠금·개발 DB 계약은 [ADR-0006](adr/0006-order-payment-creation-and-database.md)을 따른다.
+현재 구현: 최소 주문 저장, 주문 계약 스냅샷을 사용한 READY Payment 생성, 조회 API, 생성 시 중복 방지와 DB 제약. 여기에 논리적 승인·취소 작업을 저장하는 PaymentTransaction과 상태 전이, DB 불변성 방어, 장애를 주입할 수 있는 가짜 PG 계약을 더했다. 주문의 배송·구매확정 상태와 결제 요약 projection은 아직 구현하지 않았다. 생성 API·최초 생성 잠금·개발 DB 계약은 [ADR-0006](adr/0006-order-payment-creation-and-database.md)을, 작업 저장 모델과 PG 계약은 [ADR-0008](adr/0008-payment-transaction-and-fake-gateway.md)을 따른다.
+
+작업 행과 가짜 PG가 있어도 아직 승인·취소 유스케이스는 없다. T1·외부 호출·T2의 트랜잭션 경계, Payment 금액 변경, 원장 게시, 클라이언트 멱등키, outbox, 자동 복구 작업자, `Payment.activeTransactionId`는 다음 단계의 책임이다. 활성 작업은 그때까지 상태 조건으로 조회한다.
 
 1. Order/Payment/PaymentTransaction, 불변식, DB 제약, 가짜 PG 계약.
 2. 승인·취소·부분취소 + 같은 로컬 트랜잭션의 Ledger 게시.

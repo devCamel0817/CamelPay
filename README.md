@@ -4,7 +4,7 @@ PG 응답이 유실되거나 같은 요청이 동시에 들어와도 **돈이 �
 
 `Java 21` `Spring Boot 4.1` `Spring MVC` `JPA` `PostgreSQL 18` `Flyway` `Testcontainers`
 
-> **현재 상태 (2026-09-16):** 주문과 READY 결제의 생성·조회까지 구현했습니다. 승인·취소·원장·멱등성·장애복구는 설계를 마쳤고 다음 구현 대상입니다. 아래 문서는 구현한 내용과 설계를 구분해 표시합니다.
+> **현재 상태 (2026-09-22):** 주문과 READY 결제의 생성·조회, 결제 작업(PaymentTransaction) 저장 모델과 장애를 주입할 수 있는 가짜 PG까지 구현했습니다. 승인·취소 API, Payment 금액 변경, 원장, 멱등키와 자동 복구는 설계를 마쳤고 다음 구현 대상입니다. 아래 문서는 구현한 내용과 설계를 구분해 표시합니다.
 
 ## 풀려는 문제
 
@@ -22,8 +22,8 @@ PG 응답이 유실되거나 같은 요청이 동시에 들어와도 **돈이 �
 | 단계 | 범위 | 상태 |
 |---|---|---|
 | 1 | Order·Payment 생성, 불변식, DB 제약 | **완료** |
-| 1 | PaymentTransaction, 가짜 PG 계약 | 다음 작업 |
-| 2 | 승인·취소·부분취소와 같은 트랜잭션의 원장 게시 | 설계 완료 |
+| 1 | PaymentTransaction, 가짜 PG 계약 | **완료** |
+| 2 | 승인·취소·부분취소와 같은 트랜잭션의 원장 게시 | 다음 작업 |
 | 3 | 멱등키, outbox/inbox, UNKNOWN 복구, 동시성 검증 | 설계 완료 |
 | 4 | 거래·내부 원장 대사, 운영 재처리 | 설계 완료 |
 | 5 | 지급 가능 전환, 정산 명세·예약, 모의 지급 | 설계 완료 |
@@ -84,9 +84,34 @@ CONSTRAINT fk_payments_order_snapshot
 
 상태와 금액의 조합도 `ck_payments_state` CHECK로 제한합니다. 예를 들어 READY는 승인·취소액이 0이어야 하고, CANCELED는 취소액이 승인액과 같아야 합니다. 전체 스키마는 [V1 마이그레이션](src/main/resources/db/migration/V1__create_orders_and_payments.sql)에 있습니다.
 
+### 결제 작업과 가짜 PG에서 검증한 것
+
+한 번의 논리적 승인·취소를 저장하는 `PaymentTransaction`과, 장애를 주입할 수 있는 가짜 PG까지 구현했습니다. **승인·취소 API와 Payment 금액 변경, 원장 게시는 아직 없습니다.** 아래는 이번 범위에서 재현한 상황입니다. ([ADR-0008](docs/adr/0008-payment-transaction-and-fake-gateway.md))
+
+| 상황 | 막지 않으면 | 막는 장치 | 테스트 |
+|---|---|---|---|
+| 같은 결제에 두 작업이 동시에 접수됨 | 이중 승인, 잔액을 넘는 동시 취소 | `payment_id`별 비종단 작업 부분 유일 인덱스 | `concurrentActiveTransactionsCommitExactlyOne` |
+| 결과 불명(UNKNOWN)인 작업이 있는데 새 작업을 접수 | 외부에서 이미 성공한 결제를 한 번 더 실행 | UNKNOWN을 활성 작업으로 유지, 확정 거절 후에만 새 작업 허용 | `allowsNewTransactionAfterFailureButNotWhileResultIsUnknown` |
+| 앱을 거치지 않은 SQL로 확정된 작업의 금액·결과를 바꾸거나 삭제 | 금융 사실의 증거가 사라짐 | 삭제·계약 필드·종단 결과 변경 차단 트리거 | `databaseKeepsConfirmedTransactionsImmutable` |
+| 잘못된 금액·종류·상태·결과 조합, 다른 Payment의 원승인 참조, 판매자 불일치 | 불가능한 작업이 저장됨 | 규칙별 CHECK, 복합 FK, 성공 승인·외부 거래 ID 유일 제약 | `databaseRejectsImpossibleTransactionRows`, `databaseRejectsForeignKeyAndDuplicateViolations` |
+| PG가 승인한 뒤 응답이 유실됨 | 실패로 처리하고 다시 승인 | UNKNOWN으로 보존하고 같은 작업을 조회 결과로 확정 | `confirmsUnknownTransactionFromProviderLookup` |
+| 같은 외부 키로 재전송, 동시 재전송 | 외부 금액 효과가 두 번 발생 | 제공자가 키별 결과를 저장하고 금액은 한 번만 적용 | `returnsStoredResultForRetransmissionOfSameKey`, `appliesSameKeyOnlyOnceUnderConcurrentRetransmission` |
+| 서로 다른 취소 키가 동시에 잔액을 초과 요청 | 승인액보다 많이 환불 | 잔액 확인·금액 변경·결과 저장을 하나의 임계 구역에서 처리 | `doesNotExceedApprovedAmountUnderConcurrentCancelsWithDifferentKeys` |
+| 같은 외부 키를 다른 금액·판매자·종류로 재사용 | 기존 거래가 다른 요청으로 덮어써짐 | 최초 요청 내용과 키를 묶고 충돌은 예외로 거절 | `rejectsSameKeyWithDifferentRequestAndKeepsStoredResult` |
+| 적용 전 타임아웃과 조회 지연 | 실행되지 않은 작업을 실패로 확정 | 결과 불명과 NOT_FOUND를 실패와 구분 | `appliesOnceAfterTimeoutBeforeApply`, `returnsNotFoundUntilLookupDelayPasses` |
+| 기존 V1 데이터가 있는 DB에 V2 적용 | 마이그레이션이 운영 DB에서만 실패 | 후속 마이그레이션 추가와 V1 데이터 보존 검증 | `appliesVersionTwoToDatabaseThatAlreadyHasVersionOneData` |
+
+- 작업 통합 테스트: [PaymentTransactionIntegrationTests](src/test/java/com/camelpay/PaymentTransactionIntegrationTests.java)
+- 가짜 PG 계약 테스트: [InMemoryPaymentGatewayTest](src/test/java/com/camelpay/infrastructure/pg/InMemoryPaymentGatewayTest.java)
+- 작업 도메인 테스트: [PaymentTransactionTest](src/test/java/com/camelpay/payment/domain/PaymentTransactionTest.java)
+
+작업 상태는 `PENDING → PROCESSING → SUCCEEDED | FAILED | UNKNOWN`이며, UNKNOWN은 실패가 아니라 **아직 모르는 상태**입니다. 확정된 결과는 같은 결과의 재적용만 허용하고 다른 결과로 덮어쓰면 거절합니다. 외부 키는 작업 ID에서 만든 `camelpay:{작업 UUID}`이며 형식과 유일성을 DB에서 함께 검증합니다. 전체 스키마는 [V2 마이그레이션](src/main/resources/db/migration/V2__create_payment_transactions.sql)에 있습니다.
+
+가짜 PG는 성공·확정 거절·적용 전 타임아웃·적용 후 응답 유실·조회 지연을 **호출 횟수로** 재현합니다. 실제 대기나 무작위 실패를 쓰지 않으므로 테스트가 타이밍에 의존하지 않습니다. 기록은 메모리에 있으므로 인스턴스 수명 동안만 유지되며, Spring에는 `local` 프로필에서만 등록하고 장애 주입용 HTTP 엔드포인트는 만들지 않습니다.
+
 ## 다음 구현: 승인·취소의 3단계 처리 (설계)
 
-PG 호출과 DB 커밋은 하나의 원자적 트랜잭션으로 묶을 수 없습니다. 그래서 요청 접수(T1), 외부 호출, 결과 확정(T2)을 분리합니다. **이 절은 설계이며 아직 구현하지 않았습니다.**
+PG 호출과 DB 커밋은 하나의 원자적 트랜잭션으로 묶을 수 없습니다. 그래서 요청 접수(T1), 외부 호출, 결과 확정(T2)을 분리합니다. 작업 행과 가짜 PG는 위에서 구현했지만 **아래의 API·트랜잭션 경계·원장·멱등키·실행 작업자는 설계이며 아직 구현하지 않았습니다.**
 
 ```mermaid
 sequenceDiagram
@@ -131,7 +156,7 @@ sequenceDiagram
 
 ## 설계 결정 (ADR)
 
-ADR마다 검토한 대안과 trade-off를 함께 기록했습니다. 0001~0005는 전체 설계안이고, 0006·0007은 현재 구현에 적용한 결정입니다.
+ADR마다 검토한 대안과 trade-off를 함께 기록했습니다. 0001~0005는 전체 설계안이고, 0006~0008은 현재 구현에 적용한 결정입니다.
 
 | ADR | 결정 | 상태 |
 |---|---|---|
@@ -142,6 +167,7 @@ ADR마다 검토한 대안과 trade-off를 함께 기록했습니다. 0001~0005�
 | [0005](docs/adr/0005-reconciliation-and-settlement.md) | 대사 기반 지급 가능 전환과 원장 기반 정산 | Proposed |
 | [0006](docs/adr/0006-order-payment-creation-and-database.md) | PostgreSQL 개발·테스트 환경과 Order·Payment 생성 계약 | Accepted |
 | [0007](docs/adr/0007-failure-classification-and-error-response.md) | HTTP를 모르는 실패 분류와 `code`를 포함한 오류 응답 계약 | Accepted |
+| [0008](docs/adr/0008-payment-transaction-and-fake-gateway.md) | 결제 작업 저장 모델, DB 불변성 방어, 가짜 PG 결과 계약 | Accepted |
 
 초기 MSA, Kafka, 분산 Saga, 전체 Event Sourcing은 의도적으로 도입하지 않았습니다. 결제 확정과 원장 게시에는 강한 일관성이 필요하므로 단일 PostgreSQL의 로컬 트랜잭션을 사용합니다. ([ADR-0001](docs/adr/0001-modular-monolith.md))
 
@@ -262,6 +288,8 @@ Invoke-RestMethod -Uri "http://127.0.0.1:8080/api/payments/$($createdPayment.id)
 
 - 인증이 없는 로컬 학습용 API이며 `127.0.0.1`에 바인딩합니다. `merchantId`는 주문 생성용 입력값일 뿐 인증된 판매자 신원이 아닙니다. 외부에 공개하기 전에 인증과 판매자별 접근 제어가 필요합니다.
 - 초기 범위는 KRW, 수수료 0, 가짜 PG와 모의 지급입니다. 실제 PG 연동, 다중 통화, 수수료·세금은 범위 밖입니다.
+- 결제 작업(PaymentTransaction)은 저장·확정 모델과 가짜 PG 계약까지만 구현했습니다. 승인·취소 API가 없으므로 HTTP로 작업을 만들 수 없고, Payment 금액과 원장은 아직 바뀌지 않습니다.
+- 가짜 PG는 메모리 구현이며 `local` 프로필에서만 등록합니다. 기록이 인스턴스 수명 동안만 유지되므로 재시작하면 같은 외부 키의 멱등 보장이 사라집니다.
 
 ## 문서
 

@@ -3,7 +3,6 @@ package com.camelpay;
 import com.camelpay.order.application.OrderService;
 import com.camelpay.payment.application.PaymentAlreadyExistsException;
 import com.camelpay.payment.application.PaymentService;
-import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -11,7 +10,6 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.context.annotation.Import;
-import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -23,6 +21,9 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
+import static com.camelpay.support.PostgresTestSupport.assertViolates;
+import static com.camelpay.support.PostgresTestSupport.await;
+import static com.camelpay.support.PostgresTestSupport.awaitBlockedSessions;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -144,7 +145,7 @@ class OrderPaymentIntegrationTests {
                 assertThat(firstHoldsLock.await(10, TimeUnit.SECONDS)).isTrue();
                 var second = executor.submit(() -> payments.create(order.id()));
 
-                assertThat(awaitBlockedSessions(1))
+                assertThat(awaitBlockedSessions(jdbc, 1))
                         .as("두 번째 요청은 첫 요청이 잡은 주문 행 잠금을 기다려야 한다")
                         .isTrue();
                 assertThat(second).isNotDone();
@@ -221,36 +222,5 @@ class OrderPaymentIntegrationTests {
 
     private long countPayments(UUID orderId) {
         return jdbc.queryForObject("select count(*) from payments where order_id = ?", Long.class, orderId);
-    }
-
-    // 실행 순서를 sleep으로 가정하지 않는다. 다른 세션에 막힌 DB 세션이 실제로 생길 때까지 상태를 확인한다.
-    private boolean awaitBlockedSessions(long expected) throws InterruptedException {
-        var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-        while (System.nanoTime() < deadline) {
-            var blocked = jdbc.queryForObject("""
-                    select count(*) from pg_stat_activity
-                    where datname = current_database() and cardinality(pg_blocking_pids(pid)) > 0
-                    """, Long.class);
-            if (blocked == expected) return true;
-            TimeUnit.MILLISECONDS.sleep(20);
-        }
-        return false;
-    }
-
-    private static void await(CountDownLatch latch) {
-        try {
-            if (!latch.await(30, TimeUnit.SECONDS)) throw new IllegalStateException("latch timeout");
-        } catch (InterruptedException exception) {
-            Thread.currentThread().interrupt();
-            throw new IllegalStateException(exception);
-        }
-    }
-
-    // 예외 타입만 확인하면 다른 제약이 대신 막아도 통과한다. 실제로 위반한 제약 이름까지 확인한다.
-    private static void assertViolates(String constraint, ThrowingCallable statement) {
-        assertThatThrownBy(statement)
-                .isInstanceOf(DataIntegrityViolationException.class)
-                .rootCause()
-                .hasMessageContaining("\"" + constraint + "\"");
     }
 }
