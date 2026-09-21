@@ -73,6 +73,18 @@ public class Payment {
         return payment;
     }
 
+    // 승인 확정. 성공한 승인 작업 하나가 확정될 때만 호출하며 금액은 주문에서 고정한 요청 금액이어야 한다.
+    public void approve(long amount) {
+        if (status != PaymentStatus.READY) {
+            throw new IllegalStateException("승인할 수 없는 결제 상태입니다: " + status);
+        }
+        if (amount != requestedAmount) {
+            throw new IllegalArgumentException("승인 금액이 요청 금액과 다릅니다: " + amount);
+        }
+        approvedAmount = amount;
+        status = PaymentStatus.APPROVED;
+    }
+
     public long getRemainingAmount() {
         return Math.subtractExact(approvedAmount, canceledAmount);
     }

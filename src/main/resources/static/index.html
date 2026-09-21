@@ -82,8 +82,20 @@
                 <div class="result-meta"><span class="small-label">결제 ID</span><div class="id-row"><code id="result-payment-id"></code><button id="copy-payment" class="copy-button" type="button" aria-label="결제 ID 복사">복사</button></div></div>
                 <div class="result-meta"><span class="small-label">연결된 주문</span><code id="result-order-id"></code></div>
                 <p class="field-help" id="payment-created-at"></p>
+
+                <div class="divider"></div>
+                <div class="result-heading"><h3>승인 작업</h3><span id="transaction-status" class="status-badge" hidden></span></div>
+                <div class="button-row">
+                    <button class="button primary" id="approve-payment" type="button">승인 요청</button>
+                    <button class="button secondary" id="refresh-transaction" type="button" disabled>작업 조회</button>
+                </div>
+                <div id="transaction-result" hidden>
+                    <div class="result-meta"><span class="small-label">작업 ID</span><code id="transaction-id"></code></div>
+                    <div class="result-meta"><span class="small-label">외부 거래 ID</span><code id="provider-transaction-id">—</code></div>
+                    <p class="field-help" id="transaction-help"></p>
+                </div>
             </div>
-            <p class="notice"><span aria-hidden="true">i</span>현재는 결제 생성까지 지원합니다. 승인 전 금액과 잔액은 0원이며, 실제 청구는 발생하지 않습니다.</p>
+            <p class="notice"><span aria-hidden="true">i</span>승인은 접수(202) 후 작업자가 가짜 PG를 호출해 확정합니다. 결과를 모르는 동안에는 새 승인을 접수하지 않고 조회로 확인합니다.</p>
         </section>
     </div>
 

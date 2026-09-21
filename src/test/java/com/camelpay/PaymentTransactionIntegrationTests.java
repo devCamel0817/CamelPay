@@ -20,10 +20,12 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Import;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.context.ActiveProfiles;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import javax.sql.DataSource;
+import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
@@ -42,6 +44,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @SpringBootTest
+@ActiveProfiles("test")
 @Import(TestcontainersConfiguration.class)
 class PaymentTransactionIntegrationTests {
     private static final Instant REQUESTED_AT = Instant.parse("2026-09-22T00:00:00Z");
@@ -240,7 +243,7 @@ class PaymentTransactionIntegrationTests {
     // Payment 금액과 원장 반영은 다음 단계에서 구현한다.
     @Test
     void confirmsUnknownTransactionFromProviderLookup() {
-        var gateway = new InMemoryPaymentGateway();
+        var gateway = new InMemoryPaymentGateway(Clock.fixed(Instant.parse("2026-09-22T00:00:05Z"), ZoneOffset.UTC));
         var payment = createPayment(100_000);
         var approval = transactions.save(approvalFor(payment));
         approval.startProcessing();

@@ -63,20 +63,15 @@ function recordRequest(method, path, status, body, response, failed) {
     byId("activity-count").textContent = list.children.length;
 }
 
-async function request(path, method = "GET", body) {
+async function request(path, method = "GET", body, options = {}) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 15000);
+    const headers = Object.assign({ "Accept": "application/json" },
+        body ? { "Content-Type": "application/json" } : {}, options.headers || {});
     let response;
     let raw;
     try {
-        response = await fetch(path, {
-            method,
-            headers: body ? { "Content-Type": "application/json", "Accept": "application/json" }
-                : { "Accept": "application/json" },
-            body,
-            cache: "no-store",
-            signal: controller.signal
-        });
+        response = await fetch(path, { method, headers, body, cache: "no-store", signal: controller.signal });
         raw = await response.text();
     } catch (error) {
         const message = error.name === "AbortError"
@@ -84,12 +79,15 @@ async function request(path, method = "GET", body) {
             : "서버에 연결할 수 없습니다.";
         recordRequest(method, path, "연결 오류", body, message, true);
         throw new Error(message + (method === "POST"
-            ? " 생성 결과는 아직 확인되지 않았습니다. 자동 재요청은 하지 않았습니다."
+            ? " 처리 결과는 아직 확인되지 않았습니다. 자동 재요청은 하지 않았습니다."
             : " 서버 실행 상태를 확인해 주세요."));
     } finally {
         clearTimeout(timeout);
     }
-    recordRequest(method, path, String(response.status), body, raw, !response.ok);
+    // 반복 조회로 기록이 밀리지 않도록 폴링 응답은 상태가 바뀔 때만 남긴다.
+    if (!options.quiet || !response.ok) {
+        recordRequest(method, path, String(response.status), body, raw, !response.ok);
+    }
     let data;
     try {
         data = parseApiJson(raw);
@@ -116,11 +114,13 @@ async function perform(action) {
         busy = false;
         document.querySelectorAll("button").forEach((button) => { button.disabled = false; });
         document.querySelector("main").setAttribute("aria-busy", "false");
+        syncApprovalControls();
     }
 }
 
 function clearPayment() {
     paymentId = null;
+    clearTransaction();
     byId("payment-result").hidden = true;
     byId("payment-status").hidden = true;
     byId("payment-empty").hidden = false;
@@ -138,6 +138,7 @@ function renderOrder(order) {
 }
 
 function renderPayment(payment) {
+    if (paymentId !== payment.id) clearTransaction();
     paymentId = payment.id;
     // 직접 조회한 결제가 다른 주문에 속하면 이전 주문 요약을 숨긴다.
     if (selectedOrderId !== payment.orderId) {
@@ -215,3 +216,155 @@ async function copyId(value) {
 
 byId("copy-order").addEventListener("click", () => copyId(selectedOrderId));
 byId("copy-payment").addEventListener("click", () => copyId(paymentId));
+
+// ---- 승인 작업 ----
+
+const TRANSACTION_LABELS = {
+    PENDING: "접수됨", PROCESSING: "처리 중", SUCCEEDED: "승인 완료",
+    FAILED: "승인 거절", UNKNOWN: "결과 확인 중"
+};
+const TRANSACTION_HELP = {
+    PENDING: "작업자가 아직 PG를 호출하지 않았습니다.",
+    PROCESSING: "PG 호출 결과를 기다리는 중입니다.",
+    SUCCEEDED: "승인이 확정되어 결제 금액과 원장이 반영되었습니다.",
+    FAILED: "PG가 실행하지 않았음이 확정되었습니다. 새 승인을 다시 시도할 수 있습니다.",
+    UNKNOWN: "외부 결과를 알 수 없습니다. 조회로 확인하는 동안 새 승인을 접수하지 않습니다."
+};
+const POLL_INTERVAL_MS = 2000;
+const POLL_LIMIT_MS = 60000;
+const STALE_UNKNOWN_MS = 120000;
+
+let transaction = null;
+let pollTimer = null;
+let pollDeadline = 0;
+
+// 응답 유실이나 새로고침 뒤에도 같은 요청임을 알리려면 키가 유지되어야 한다.
+function approvalKeyStorageId(id) {
+    return "camelpay.approval-key." + id;
+}
+
+function approvalKeyFor(id) {
+    let key = null;
+    try { key = sessionStorage.getItem(approvalKeyStorageId(id)); } catch { key = null; }
+    if (!key) {
+        key = crypto.randomUUID ? crypto.randomUUID()
+            : Date.now().toString(16) + "-" + Math.random().toString(16).slice(2);
+        try { sessionStorage.setItem(approvalKeyStorageId(id), key); } catch { /* 저장소가 없어도 동작한다 */ }
+    }
+    return key;
+}
+
+function discardApprovalKey(id) {
+    try { sessionStorage.removeItem(approvalKeyStorageId(id)); } catch { /* 무시한다 */ }
+}
+
+function stopPolling() {
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = null;
+}
+
+function clearTransaction() {
+    stopPolling();
+    transaction = null;
+    byId("transaction-result").hidden = true;
+    byId("transaction-status").hidden = true;
+    syncApprovalControls();
+}
+
+function syncApprovalControls() {
+    if (busy) return;
+    const approve = byId("approve-payment");
+    const refresh = byId("refresh-transaction");
+    const pending = transaction && !["SUCCEEDED", "FAILED"].includes(transaction.status);
+    approve.disabled = !paymentId || pending || (transaction && transaction.status === "SUCCEEDED");
+    approve.textContent = transaction && transaction.status === "FAILED" ? "새 승인 시도" : "승인 요청";
+    refresh.disabled = !transaction;
+}
+
+function renderTransaction(data) {
+    transaction = data;
+    const badge = byId("transaction-status");
+    badge.textContent = (TRANSACTION_LABELS[data.status] || "상태 확인 필요") + " · " + data.status;
+    badge.hidden = false;
+    byId("transaction-id").textContent = data.id;
+    byId("provider-transaction-id").textContent = data.providerTransactionId || "—";
+    const stale = data.status === "UNKNOWN"
+        && Date.now() - new Date(data.requestedAt).getTime() > STALE_UNKNOWN_MS;
+    byId("transaction-help").textContent = data.failureCode
+        ? TRANSACTION_HELP[data.status] + " 거절 코드: " + data.failureCode
+        : (stale ? "결과 불명이 오래 지속되고 있습니다. 운영 확인이 필요합니다."
+            : (TRANSACTION_HELP[data.status] || ""));
+    byId("transaction-result").hidden = false;
+    syncApprovalControls();
+}
+
+async function refreshPaymentAmounts() {
+    if (!paymentId) return;
+    renderPayment(await request("/api/payments/" + encodeURIComponent(paymentId), "GET", undefined, { quiet: true }));
+}
+
+function startPolling() {
+    stopPolling();
+    pollDeadline = Date.now() + POLL_LIMIT_MS;
+    pollTimer = setInterval(async () => {
+        if (!transaction) return stopPolling();
+        if (Date.now() > pollDeadline) {
+            stopPolling();
+            notify("자동 조회를 멈췄습니다. 작업 조회 버튼으로 직접 확인해 주세요.");
+            return;
+        }
+        const previous = transaction.status;
+        const path = "/api/payment-transactions/" + encodeURIComponent(transaction.id);
+        try {
+            const data = await request(path, "GET", undefined, { quiet: true });
+            if (data.status !== previous) {
+                recordRequest("GET", path, "200", null, JSON.stringify(data, null, 2), false);
+            }
+            renderTransaction(data);
+            if (["SUCCEEDED", "FAILED"].includes(data.status)) {
+                stopPolling();
+                if (data.status === "SUCCEEDED") await refreshPaymentAmounts();
+                notify(data.status === "SUCCEEDED" ? "승인이 확정되었습니다." : "승인이 거절되었습니다.");
+            }
+        } catch (error) {
+            stopPolling();
+            notify(error.message, true);
+        }
+    }, POLL_INTERVAL_MS);
+}
+
+byId("approve-payment").addEventListener("click", () => {
+    perform(async () => {
+        if (!paymentId) throw new Error("먼저 결제를 생성하거나 조회해 주세요.");
+        // 확정 거절 이후의 재시도만 새 키를 쓴다. 그 밖의 재요청은 같은 작업이어야 한다.
+        if (transaction && transaction.status === "FAILED") discardApprovalKey(paymentId);
+        const key = approvalKeyFor(paymentId);
+        const data = await request("/api/payments/" + encodeURIComponent(paymentId) + "/approvals", "POST",
+            undefined, { headers: { "Idempotency-Key": key } });
+        renderTransaction(data);
+        if (["SUCCEEDED", "FAILED"].includes(data.status)) {
+            if (data.status === "SUCCEEDED") await refreshPaymentAmounts();
+            notify("이미 끝난 작업의 결과를 받았습니다.");
+        } else {
+            startPolling();
+            notify("승인을 접수했습니다. 결과가 나올 때까지 2초 간격으로 조회합니다.");
+        }
+    });
+});
+
+byId("refresh-transaction").addEventListener("click", () => {
+    perform(async () => {
+        if (!transaction) throw new Error("조회할 작업이 없습니다.");
+        const data = await request("/api/payment-transactions/" + encodeURIComponent(transaction.id));
+        renderTransaction(data);
+        if (data.status === "SUCCEEDED") await refreshPaymentAmounts();
+        notify("작업 상태를 조회했습니다.");
+    });
+});
+
+// 화면을 떠나면 자동 조회를 멈춘다.
+document.addEventListener("visibilitychange", () => {
+    if (document.hidden) stopPolling();
+});
+window.addEventListener("beforeunload", stopPolling);
+syncApprovalControls();

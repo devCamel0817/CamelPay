@@ -1,5 +1,6 @@
 package com.camelpay.payment.application;
 
+import java.time.Instant;
 import java.util.Objects;
 
 // 승인·취소 실행 결과. 성공과 확정 거절만 확정된 사실이고 Unknown은 확정되지 않은 상태다.
@@ -7,10 +8,13 @@ public sealed interface ProviderExecutionResult extends ProviderLookupResult
         permits ProviderExecutionResult.Succeeded, ProviderExecutionResult.Declined,
                 ProviderExecutionResult.Unknown {
 
-    // 외부 거래 ID는 취소 참조와 대사에 사용한다.
-    record Succeeded(ProviderOperation operation, String providerTransactionId) implements ProviderExecutionResult {
+    // 외부 거래 ID는 취소 참조와 대사에 사용한다. occurredAt은 제공자가 사실을 확정한 시각이며
+    // 내부 기록 시각과 구분해 원장에 남긴다.
+    record Succeeded(ProviderOperation operation, String providerTransactionId, Instant occurredAt)
+            implements ProviderExecutionResult {
         public Succeeded {
             Objects.requireNonNull(operation, "operation");
+            Objects.requireNonNull(occurredAt, "occurredAt");
             if (providerTransactionId == null || providerTransactionId.isBlank()) {
                 throw new IllegalArgumentException("성공 결과에는 외부 거래 ID가 필요합니다.");
             }

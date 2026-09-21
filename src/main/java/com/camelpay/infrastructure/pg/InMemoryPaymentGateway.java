@@ -10,12 +10,13 @@ import com.camelpay.payment.application.ProviderLookupResult;
 import com.camelpay.payment.application.ProviderLookupResult.NotFound;
 import com.camelpay.payment.application.ProviderOperation;
 import com.camelpay.payment.domain.TransactionType;
-import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Component;
 
+import java.time.Clock;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.UUID;
 
 /**
  * 메모리에 기록을 보관하는 가짜 PG다.
@@ -23,9 +24,10 @@ import java.util.Objects;
  * <p>한계: 기록이 인스턴스 수명 동안만 유지되므로 재시작하면 같은 키의 멱등 보장이 사라진다.
  * 여러 프로세스가 같은 기록을 공유하지도 않는다. 실제 PG 연동에서는 제공자의 멱등 계약과 유효기간을
  * Adapter 계약으로 다시 확인해야 한다.
+ *
+ * <p>현재 유일한 제공자 구현이므로 모든 프로필에 등록한다. 실제 Adapter가 생기면 그쪽으로 교체한다.
  */
 @Component
-@Profile("local")
 public class InMemoryPaymentGateway implements PaymentGateway, PaymentGatewaySimulator {
     private static final String DECLINE_ORIGINAL_NOT_FOUND = "ORIGINAL_TRANSACTION_NOT_FOUND";
     private static final String DECLINE_ORIGINAL_MISMATCH = "ORIGINAL_TRANSACTION_MISMATCH";
@@ -36,10 +38,14 @@ public class InMemoryPaymentGateway implements PaymentGateway, PaymentGatewaySim
     private final Map<String, Operation> operations = new HashMap<>();
     private final Map<String, Injection> injections = new HashMap<>();
     private final Map<String, Approval> approvals = new HashMap<>();
+    private final Clock clock;
     private long executionCalls;
     private long lookupCalls;
     private long appliedOperations;
-    private long transactionSequence;
+
+    public InMemoryPaymentGateway(Clock clock) {
+        this.clock = Objects.requireNonNull(clock, "clock");
+    }
 
     @Override
     public ProviderExecutionResult approve(ProviderOperation operation) {
@@ -104,10 +110,11 @@ public class InMemoryPaymentGateway implements PaymentGateway, PaymentGatewaySim
         var declineCode = amountDeclineCode(request, originalProviderTransactionId);
         if (declineCode != null) return operation.confirm(new Declined(request, declineCode));
 
-        var providerTransactionId = "pg-tx-" + (++transactionSequence);
+        // 재시작해도 겹치지 않도록 순번 대신 UUID를 쓴다. 발생 시각은 최초 성공 때 한 번만 정한다.
+        var providerTransactionId = "pg-tx-" + UUID.randomUUID();
         applyAmount(request, originalProviderTransactionId, providerTransactionId);
         appliedOperations++;
-        var succeeded = operation.confirm(new Succeeded(request, providerTransactionId));
+        var succeeded = operation.confirm(new Succeeded(request, providerTransactionId, clock.instant()));
         if (injection != null && injection.loseResponseAfterApply) {
             return new Unknown(key, "적용 후 응답 유실");
         }
@@ -205,7 +212,7 @@ public class InMemoryPaymentGateway implements PaymentGateway, PaymentGatewaySim
             executionCalls = 0;
             lookupCalls = 0;
             appliedOperations = 0;
-            transactionSequence = 0;
+
         }
     }
 
