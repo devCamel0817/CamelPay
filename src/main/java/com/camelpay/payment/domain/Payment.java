@@ -85,6 +85,22 @@ public class Payment {
         status = PaymentStatus.APPROVED;
     }
 
+    // 취소 확정. 성공한 취소 작업 하나가 확정될 때만 호출한다. 잔액을 넘는 취소는 불변식 위반이다.
+    public void cancel(long amount) {
+        if (!canCancel(amount)) {
+            throw new IllegalStateException("취소할 수 없는 결제입니다: status=" + status
+                    + ", 잔액=" + getRemainingAmount() + ", 요청=" + amount);
+        }
+        canceledAmount = Math.addExact(canceledAmount, amount);
+        status = canceledAmount == approvedAmount ? PaymentStatus.CANCELED : PaymentStatus.PARTIALLY_CANCELED;
+    }
+
+    // 확정 전에 먼저 확인한다. 외부에서 이미 성공한 취소를 예외로 롤백만 반복하지 않기 위해서다.
+    public boolean canCancel(long amount) {
+        var cancelable = status == PaymentStatus.APPROVED || status == PaymentStatus.PARTIALLY_CANCELED;
+        return cancelable && amount > 0 && amount <= getRemainingAmount();
+    }
+
     public long getRemainingAmount() {
         return Math.subtractExact(approvedAmount, canceledAmount);
     }

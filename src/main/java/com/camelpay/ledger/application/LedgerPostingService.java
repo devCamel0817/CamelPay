@@ -28,10 +28,21 @@ public class LedgerPostingService {
      * 원장 게시가 성공한 뒤 결제 확정이 롤백되어 금액과 원장이 어긋날 수 있다.
      */
     @Transactional(propagation = Propagation.MANDATORY)
-    public void postPaymentApproval(PaymentApprovalPosting posting) {
-        var journalPosting = JournalPosting.paymentApproval(posting.transactionId(), posting.merchantId(),
+    public void postPaymentApproval(PaymentPosting posting) {
+        save(JournalPosting.paymentApproval(posting.transactionId(), posting.merchantId(),
                 posting.paymentId(), posting.amount(), posting.currency(),
-                posting.occurredAt(), clock.instant());
+                posting.occurredAt(), clock.instant()));
+    }
+
+    // 취소 성공 분개다. 승인과 같은 이유로 호출자의 확정 트랜잭션에 반드시 참여한다.
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void postPaymentCancel(PaymentPosting posting) {
+        save(JournalPosting.paymentCancel(posting.transactionId(), posting.merchantId(),
+                posting.paymentId(), posting.amount(), posting.currency(),
+                posting.occurredAt(), clock.instant()));
+    }
+
+    private void save(JournalPosting journalPosting) {
         journals.save(journalPosting.journal());
         entries.saveAll(journalPosting.entries());
     }

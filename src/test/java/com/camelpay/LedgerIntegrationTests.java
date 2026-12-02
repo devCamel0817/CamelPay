@@ -1,7 +1,7 @@
 package com.camelpay;
 
 import com.camelpay.ledger.application.LedgerPostingService;
-import com.camelpay.ledger.application.PaymentApprovalPosting;
+import com.camelpay.ledger.application.PaymentPosting;
 import com.camelpay.order.application.OrderService;
 import com.camelpay.payment.application.PaymentService;
 import com.camelpay.payment.application.PaymentView;
@@ -127,8 +127,8 @@ class LedgerIntegrationTests {
                 UUID.randomUUID(), journalId, account, side, amount);
     }
 
-    private PaymentApprovalPosting posting(PaymentTransaction approval) {
-        return new PaymentApprovalPosting(approval.getId(), approval.getMerchantId(), approval.getPaymentId(),
+    private PaymentPosting posting(PaymentTransaction approval) {
+        return new PaymentPosting(approval.getId(), approval.getMerchantId(), approval.getPaymentId(),
                 approval.getAmount(), approval.getCurrency(), OCCURRED_AT);
     }
 

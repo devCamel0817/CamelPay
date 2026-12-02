@@ -3,6 +3,7 @@
 - 날짜: 2026-09-16
 - 상태: Accepted — 현재 Order·Payment API에 적용
 - 관련: ADR-0004, ADR-0006
+- 변경: 업무 규칙 거절(422)은 [ADR-0010](0010-cancel-execution-and-same-key-resend.md)의 취소 금액·상태 검사에서 `BusinessRuleException`으로 도입했다.
 
 ## 맥락
 

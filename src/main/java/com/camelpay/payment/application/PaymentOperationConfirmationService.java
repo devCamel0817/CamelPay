@@ -1,7 +1,7 @@
 package com.camelpay.payment.application;
 
 import com.camelpay.ledger.application.LedgerPostingService;
-import com.camelpay.ledger.application.PaymentApprovalPosting;
+import com.camelpay.ledger.application.PaymentPosting;
 import com.camelpay.payment.application.ProviderExecutionResult.Declined;
 import com.camelpay.payment.application.ProviderExecutionResult.Succeeded;
 import com.camelpay.payment.application.ProviderExecutionResult.Unknown;
@@ -10,6 +10,7 @@ import com.camelpay.payment.domain.Payment;
 import com.camelpay.payment.domain.PaymentOperationOutbox;
 import com.camelpay.payment.domain.PaymentTransaction;
 import com.camelpay.payment.domain.TransactionStatus;
+import com.camelpay.payment.domain.TransactionType;
 import com.camelpay.payment.infrastructure.PaymentOperationOutboxRepository;
 import com.camelpay.payment.infrastructure.PaymentRepository;
 import com.camelpay.payment.infrastructure.PaymentTransactionRepository;
@@ -72,7 +73,7 @@ public class PaymentOperationConfirmationService {
             case Succeeded succeeded -> applySuccess(payment, transaction, outbox, succeeded, now);
             case Declined declined -> applyDecline(transaction, outbox, declined, now);
             case Unknown unknown -> keepUnresolved(transaction, outbox, "UNKNOWN_RESPONSE", now);
-            case NotFound ignored -> keepUnresolved(transaction, outbox, "NOT_FOUND", now);
+            case NotFound ignored -> keepNotFound(transaction, outbox, now);
         };
     }
 
@@ -86,14 +87,43 @@ public class PaymentOperationConfirmationService {
                     () -> transaction.succeed(succeeded.providerTransactionId(), now));
         }
 
+        return switch (transaction.getType()) {
+            case APPROVAL -> confirmApproval(payment, transaction, outbox, succeeded, now);
+            case CANCEL -> confirmCancel(payment, transaction, outbox, succeeded, now);
+        };
+    }
+
+    private OperationConfirmation confirmApproval(Payment payment, PaymentTransaction transaction,
+                                                  PaymentOperationOutbox outbox, Succeeded succeeded, Instant now) {
         transaction.succeed(succeeded.providerTransactionId(), now);
         payment.approve(transaction.getAmount());
         // 게시가 실패하면 작업 성공과 Payment 갱신도 함께 롤백된다.
-        ledger.postPaymentApproval(new PaymentApprovalPosting(transaction.getId(), transaction.getMerchantId(),
-                transaction.getPaymentId(), transaction.getAmount(), transaction.getCurrency(),
-                succeeded.occurredAt()));
+        ledger.postPaymentApproval(posting(transaction, succeeded));
         outbox.complete(now);
         return OperationConfirmation.APPROVED;
+    }
+
+    private OperationConfirmation confirmCancel(Payment payment, PaymentTransaction transaction,
+                                                PaymentOperationOutbox outbox, Succeeded succeeded, Instant now) {
+        // 활성 작업이 하나뿐이라 접수 때 확인한 잔액은 그대로여야 한다. 어긋났다면 내부 기록이 이미 틀린 것이다.
+        // 외부는 이미 취소했으므로 거절할 수 없고, 예외로 롤백하면 조회-확정-롤백이 끝없이 반복된다.
+        // 확정하지 않고 결과 불명으로 격리해 운영이 확인하게 한다.
+        if (!payment.canCancel(transaction.getAmount())) {
+            log.error("외부 취소 성공이 내부 잔액과 맞지 않아 확정하지 않습니다. transaction={}, payment={}, 잔액={}, 취소={}",
+                    transaction.getId(), payment.getId(), payment.getRemainingAmount(), transaction.getAmount());
+            keepUnresolved(transaction, outbox, "INVARIANT_VIOLATION", now);
+            return OperationConfirmation.INVARIANT_VIOLATION;
+        }
+        transaction.succeed(succeeded.providerTransactionId(), now);
+        payment.cancel(transaction.getAmount());
+        ledger.postPaymentCancel(posting(transaction, succeeded));
+        outbox.complete(now);
+        return OperationConfirmation.CANCELED;
+    }
+
+    private static PaymentPosting posting(PaymentTransaction transaction, Succeeded succeeded) {
+        return new PaymentPosting(transaction.getId(), transaction.getMerchantId(), transaction.getPaymentId(),
+                transaction.getAmount(), transaction.getCurrency(), succeeded.occurredAt());
     }
 
     private OperationConfirmation applyDecline(PaymentTransaction transaction, PaymentOperationOutbox outbox,
@@ -106,20 +136,37 @@ public class PaymentOperationConfirmationService {
                     () -> transaction.fail(declined.declineCode(), now));
         }
 
-        // 확정 거절은 정상적으로 끝난 작업이다. Payment는 READY로 두고 원장도 만들지 않는다.
+        // 확정 거절은 정상적으로 끝난 작업이다. Payment 금액과 원장은 바꾸지 않는다.
+        // 취소는 내부 잔액 검사를 통과한 요청이므로, 거절됐다면 내부와 제공자 기록이 어긋났을 수 있다.
+        if (transaction.getType() == TransactionType.CANCEL) {
+            log.error("내부 검사를 통과한 취소가 거절됐습니다. 대사로 확인이 필요합니다. transaction={}, code={}",
+                    transaction.getId(), declined.declineCode());
+        }
         transaction.fail(declined.declineCode(), now);
         outbox.complete(now);
         return OperationConfirmation.DECLINED;
     }
 
-    // 결과를 모르는 동안에는 활성 작업으로 남겨 후속 승인을 막고 조회 일정만 잡는다.
+    // 결과를 모르는 동안에는 활성 작업으로 남겨 후속 작업을 막고 조회 일정만 잡는다.
     private OperationConfirmation keepUnresolved(PaymentTransaction transaction, PaymentOperationOutbox outbox,
                                                  String errorKind, Instant now) {
+        markUnknown(transaction);
+        outbox.scheduleLookup(nextLookupAt(outbox, now), errorKind, now);
+        return OperationConfirmation.UNRESOLVED;
+    }
+
+    // 제공자에 기록이 없다. 연속 횟수를 세어 두면 준비 단계가 같은 키 재전송 여부를 정한다. (ADR-0010)
+    private OperationConfirmation keepNotFound(PaymentTransaction transaction, PaymentOperationOutbox outbox,
+                                               Instant now) {
+        markUnknown(transaction);
+        outbox.scheduleLookupAfterNotFound(nextLookupAt(outbox, now), now);
+        return OperationConfirmation.UNRESOLVED;
+    }
+
+    private static void markUnknown(PaymentTransaction transaction) {
         if (transaction.getStatus() == TransactionStatus.PROCESSING) {
             transaction.markResultUnknown();
         }
-        outbox.scheduleLookup(nextLookupAt(outbox, now), errorKind, now);
-        return OperationConfirmation.UNRESOLVED;
     }
 
     // 외부 결과가 저장된 요청과 다르면 확정하지 않는다. 금액·계정을 외부 값으로 덮어쓰지 않는다.

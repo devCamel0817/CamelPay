@@ -29,6 +29,18 @@ public final class JournalPosting {
                 LedgerEntry.of(journal.getId(), LedgerAccount.MERCHANT_PENDING, EntrySide.CREDIT, amount)));
     }
 
+    // 정산 가능 전 취소: 차변 MERCHANT_PENDING / 대변 PG_CLEARING. 취소 금액만 반대로 게시하며 원승인 전체의 역분개가 아니다.
+    // 지급 가능 전환이 생기면 차감 계정(PENDING/AVAILABLE)을 Payment 잠금 안에서 골라야 한다. (ADR-0010)
+    public static JournalPosting paymentCancel(UUID transactionId, UUID merchantId, UUID paymentId,
+                                               long amount, String currency,
+                                               Instant occurredAt, Instant recordedAt) {
+        var journal = LedgerJournal.of(JournalSourceType.PAYMENT, transactionId, PostingRole.CANCEL,
+                merchantId, paymentId, currency, occurredAt, recordedAt);
+        return new JournalPosting(journal, List.of(
+                LedgerEntry.of(journal.getId(), LedgerAccount.MERCHANT_PENDING, EntrySide.DEBIT, amount),
+                LedgerEntry.of(journal.getId(), LedgerAccount.PG_CLEARING, EntrySide.CREDIT, amount)));
+    }
+
     public LedgerJournal journal() {
         return journal;
     }

@@ -44,6 +44,10 @@ public class PaymentOperationOutbox {
     @Column(length = 40)
     private String lastErrorKind;
 
+    // 연속으로 NOT_FOUND를 받은 조회 횟수다. 같은 키 재전송 여부를 정하는 근거다. (ADR-0010)
+    @Column(nullable = false)
+    private int consecutiveNotFoundLookups;
+
     @Column(nullable = false)
     private Instant updatedAt;
 
@@ -80,8 +84,26 @@ public class PaymentOperationOutbox {
         return leaseExpiresAt == null || !leaseExpiresAt.isAfter(now);
     }
 
-    // 결과를 모르는 작업은 조회 단계로 넘긴다. 승인 호출을 다시 보내지 않는다.
+    // 결과를 모르는 작업은 조회 단계로 넘긴다. NOT_FOUND가 아닌 결과는 연속 횟수를 끊는다.
     public void scheduleLookup(Instant nextAttemptAt, String errorKind, Instant now) {
+        this.consecutiveNotFoundLookups = 0;
+        moveToLookup(nextAttemptAt, errorKind, now);
+    }
+
+    // 제공자에 기록이 없다는 조회 결과다. 실패의 증거가 아니므로 횟수만 센다.
+    public void scheduleLookupAfterNotFound(Instant nextAttemptAt, Instant now) {
+        this.consecutiveNotFoundLookups++;
+        moveToLookup(nextAttemptAt, "NOT_FOUND", now);
+    }
+
+    // 제공자의 키 멱등 보장 안에서 같은 키로 다시 보낸다. 새 작업을 만들지 않는다. (ADR-0010)
+    public void resumeExecutionWithSameKey(Instant now) {
+        this.stage = OutboxStage.EXECUTE;
+        this.consecutiveNotFoundLookups = 0;
+        this.updatedAt = Objects.requireNonNull(now, "now");
+    }
+
+    private void moveToLookup(Instant nextAttemptAt, String errorKind, Instant now) {
         this.stage = OutboxStage.LOOKUP;
         this.nextAttemptAt = Objects.requireNonNull(nextAttemptAt, "nextAttemptAt");
         this.lastErrorKind = errorKind;

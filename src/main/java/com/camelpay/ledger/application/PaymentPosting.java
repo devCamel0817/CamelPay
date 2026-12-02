@@ -5,9 +5,9 @@ import java.util.Objects;
 import java.util.UUID;
 
 // payment 모듈이 원장에 넘기는 값이다. 모듈 사이는 ID와 값으로만 협력한다.
-public record PaymentApprovalPosting(UUID transactionId, UUID merchantId, UUID paymentId,
-                                     long amount, String currency, Instant occurredAt) {
-    public PaymentApprovalPosting {
+public record PaymentPosting(UUID transactionId, UUID merchantId, UUID paymentId,
+                             long amount, String currency, Instant occurredAt) {
+    public PaymentPosting {
         Objects.requireNonNull(transactionId, "transactionId");
         Objects.requireNonNull(merchantId, "merchantId");
         Objects.requireNonNull(paymentId, "paymentId");

@@ -1,7 +1,6 @@
 package com.camelpay.payment.application;
 
 import com.camelpay.payment.infrastructure.PaymentTransactionRepository;
-import org.hibernate.exception.ConstraintViolationException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -10,14 +9,11 @@ import java.util.UUID;
 
 @Service
 public class PaymentApprovalService {
-    // 예상한 경합만 기존 결과 조회로 바꾼다. 다른 제약 위반은 내부 오류로 그대로 올린다. (ADR-0007)
-    private static final String IDEMPOTENCY_SCOPE_CONSTRAINT = "uq_idempotency_records_scope";
-
     private final ApprovalAcceptance acceptance;
-    private final IdempotentApprovalReader existingRequests;
+    private final IdempotentRequestReader existingRequests;
     private final PaymentTransactionRepository transactions;
 
-    PaymentApprovalService(ApprovalAcceptance acceptance, IdempotentApprovalReader existingRequests,
+    PaymentApprovalService(ApprovalAcceptance acceptance, IdempotentRequestReader existingRequests,
                            PaymentTransactionRepository transactions) {
         this.acceptance = acceptance;
         this.existingRequests = existingRequests;
@@ -34,8 +30,8 @@ public class PaymentApprovalService {
         try {
             return acceptance.accept(paymentId, idempotencyKey);
         } catch (DataIntegrityViolationException violation) {
-            if (!violatesIdempotencyScope(violation)) throw violation;
-            return existingRequests.resolve(paymentId, idempotencyKey);
+            if (!IdempotentRequestReader.violatesIdempotencyScope(violation)) throw violation;
+            return existingRequests.resolveApproval(paymentId, idempotencyKey);
         }
     }
 
@@ -43,15 +39,5 @@ public class PaymentApprovalService {
     public PaymentTransactionView find(UUID transactionId) {
         return PaymentTransactionView.from(transactions.findById(transactionId)
                 .orElseThrow(() -> new PaymentTransactionNotFoundException(transactionId)));
-    }
-
-    private static boolean violatesIdempotencyScope(DataIntegrityViolationException violation) {
-        if (violation.getCause() instanceof ConstraintViolationException constraint
-                && IDEMPOTENCY_SCOPE_CONSTRAINT.equals(constraint.getConstraintName())) {
-            return true;
-        }
-        // 제약 이름을 추출하지 못한 드라이버·언어 설정에 대비해 원인 메시지도 확인한다.
-        var cause = violation.getMostSpecificCause().getMessage();
-        return cause != null && cause.contains(IDEMPOTENCY_SCOPE_CONSTRAINT);
     }
 }

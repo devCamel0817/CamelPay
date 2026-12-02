@@ -1,5 +1,6 @@
 package com.camelpay.infrastructure.web;
 
+import com.camelpay.error.BusinessRuleException;
 import com.camelpay.error.CamelPayException;
 import com.camelpay.error.ConflictException;
 import com.camelpay.error.NotFoundException;
@@ -25,6 +26,7 @@ class ApiExceptionHandler extends ResponseEntityExceptionHandler {
         var status = switch (exception) {
             case NotFoundException ignored -> HttpStatus.NOT_FOUND;
             case ConflictException ignored -> HttpStatus.CONFLICT;
+            case BusinessRuleException ignored -> HttpStatus.UNPROCESSABLE_CONTENT;
         };
         var problem = ProblemDetail.forStatusAndDetail(status, exception.getMessage());
         exception.details().forEach(problem::setProperty);

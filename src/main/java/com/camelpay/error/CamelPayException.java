@@ -5,7 +5,7 @@ import java.util.Objects;
 
 // 사용자가 일으킬 수 있는 업무 실패의 분류. HTTP 상태는 진입 계층이 분류에 따라 정한다.
 public abstract sealed class CamelPayException extends RuntimeException
-        permits NotFoundException, ConflictException {
+        permits NotFoundException, ConflictException, BusinessRuleException {
     private final String code;
 
     protected CamelPayException(String code, String message) {

@@ -1,7 +1,7 @@
 # CamelPay 도메인 모델과 시스템 경계
 
 - 작성일: 2026-09-15
-- 상태: 전체 목표 설계. 2026-09-16에 Order·READY Payment 생성·조회와 Flyway V1을, 2026-09-22에 PaymentTransaction 저장 모델(V2), 가짜 PG 계약, 그리고 **승인 유스케이스 전체**(멱등 접수·실행 큐·결과와 원장의 원자적 확정·UNKNOWN 조회 복구, V3·V4)를 구현했다. 취소, 웹훅, 대사, 정산은 아직 미구현이다.
+- 상태: 전체 목표 설계. 2026-09-16에 Order·READY Payment 생성·조회와 Flyway V1을, 2026-09-22에 PaymentTransaction 저장 모델(V2), 가짜 PG 계약, 그리고 **승인 유스케이스 전체**(멱등 접수·실행 큐·결과와 원장의 원자적 확정·UNKNOWN 조회 복구, V3·V4)를 구현했다. 2026-12-02에 **취소·부분취소**와 결과 불명 작업의 같은 키 재전송(V5)을 구현했다([ADR-0010](adr/0010-cancel-execution-and-same-key-resend.md)). 웹훅, 대사, 정산은 아직 미구현이다.
 - 목적: 서비스 운영자 관점에서 결제·원장·대사·정산의 일관성과 장애복구를 학습한다.
 - KREAM Pay의 공개되지 않은 내부 구조를 가정하지 않는다. 아래는 CamelPay 자체 설계다.
 
@@ -201,7 +201,7 @@ LedgerJournal에는 PaymentTransaction 외의 sourceType/sourceId도 있다. 위
 - 내부 명령은 항상 ‘명시적 금액을 가진 CANCEL’이다.
 - 취소 이력이 없다면 전체취소 금액은 승인액 전체다.
 - 부분취소 후 ‘전체취소’는 남은 잔액 전부를 의미한다. 승인액 전체를 다시 취소하지 않는다.
-- API의 ALL_REMAINING 모드는 T1의 Payment 잠금 안에서 금액을 계산하고 그 값을 작업에 고정한다. 같은 멱등키로 다시 호출해도 재계산하지 않는다.
+- ~~API의 ALL_REMAINING 모드는 T1의 Payment 잠금 안에서 금액을 계산하고 그 값을 작업에 고정한다.~~ 구현에서는 만들지 않았다. 전체취소는 클라이언트가 잔액 전부를 금액으로 보내는 요청이다. 같은 키의 재요청이 항상 같은 금액을 보내므로 멱등 비교가 단순해진다. ([ADR-0010](adr/0010-cancel-execution-and-same-key-resend.md))
 - 누적 취소액이 승인액과 같아지면 CANCELED다. 잔액이 0인 상태에서 새 키로 취소하면 취소 가능 금액 없음으로 거절한다.
 
 ### 데이터 변경 예제: 100,000원 승인 → 30,000원 부분취소 → 잔액 70,000원 취소
@@ -224,7 +224,7 @@ LedgerJournal에는 PaymentTransaction 외의 sourceType/sourceId도 있다. 위
 ### API 멱등성
 
 - 유일 범위: `(merchantId, operationType, idempotencyKey)`.
-- 요청 fingerprint에는 paymentId, 모드(EXACT/ALL_REMAINING), 요청 금액, 통화 등 작업 의미를 결정하는 값을 포함한다. ALL_REMAINING의 계산된 금액은 결과에 고정하며 원 요청 fingerprint와 구분한다.
+- 요청 fingerprint에는 paymentId, 작업 종류, 요청 금액, 통화 등 작업 의미를 결정하는 값을 포함한다. 취소는 금액을 항상 명시하므로(ADR-0010) 모드를 구분하지 않는다.
 - 동일 키 + 동일 요청: 기존 작업을 반환한다. 비종단이면 202, 종단이면 저장된 최종 응답을 반환한다.
 - 동일 키 + 다른 요청: 409 충돌. 다른 Payment로 키를 재사용해도 충돌한다.
 - PENDING/UNKNOWN은 최종 실패 응답으로 고정하지 않는다. 작업이 종결된 후 최종 응답을 고정하고 재전달한다.
@@ -280,7 +280,7 @@ MERCHANT_AVAILABLE의 음수 순잔액은 다음 판매대금과 상계한다. �
 - 판매자 지급 성공: 차변 PAYOUT_RESERVED / 대변 CASH.
 - 확정 배치의 지급을 포기하고 예약 해제: 차변 PAYOUT_RESERVED / 대변 MERCHANT_AVAILABLE. 지급 UNKNOWN에는 해제하지 않는다.
 
-각 journal은 sourceType/sourceId/postingRole, occurredAt(외부 발생 시각), recordedAt(내부 게시 시각), 통화를 가진다. 취소 분개는 원승인 journal 참조를 남긴다. 부분취소는 그 금액만 반대로 게시하므로 원승인 전체의 역분개가 아니다.
+각 journal은 sourceType/sourceId/postingRole, occurredAt(외부 발생 시각), recordedAt(내부 게시 시각), 통화를 가진다. 취소 분개는 원승인을 추적할 수 있어야 한다. 별도 컬럼 대신 결제 작업의 `original_approval_id`를 따라 원승인 작업과 그 분개를 찾는다(ADR-0010). 부분취소는 그 금액만 반대로 게시하므로 원승인 전체의 역분개가 아니다.
 
 - 엔트리는 양의 금액과 DEBIT/CREDIT 방향으로 표현한다. 음수 Entry를 섞지 않는다.
 - `sourceType + sourceId + postingRole` 유일 제약으로 재게시를 막는다.
@@ -430,7 +430,7 @@ JPA의 낙관적 version은 오래된 수정 검출을 보조한다. 금융 작�
 - **결과 통지용 outbox와 주문 결제 요약 projection을 만들지 않았다.** 소비자가 아직 없어 전달 보장을 검증할 대상이 없기 때문이다. 실행 큐(`payment_operation_outbox`)는 작업 실행과 조회 복구에만 쓴다. 주문 projection과 inbox는 소비자를 만들 때 함께 도입한다.
 - 멱등 레코드에 최종 응답을 복제하지 않고 작업 행을 가리킨다. 응답은 작업에서 만든다.
 - `Payment.activeTransactionId`를 추가하지 않았다. 활성 작업은 부분 유일 인덱스와 상태 조건으로 판단한다.
-- 취소 실행, 웹훅, 적용 전 타임아웃의 운영 종결 기능은 다음 단계의 책임이다.
+- 웹훅과 운영 종결 기능은 다음 단계의 책임이다. 취소 실행과 적용 전 타임아웃의 같은 키 재전송은 [ADR-0010](adr/0010-cancel-execution-and-same-key-resend.md)에서 구현했다.
 
 1. Order/Payment/PaymentTransaction, 불변식, DB 제약, 가짜 PG 계약.
 2. 승인·취소·부분취소 + 같은 로컬 트랜잭션의 Ledger 게시.

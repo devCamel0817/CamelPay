@@ -51,8 +51,9 @@ public class PaymentOperationWorker {
 
         var result = call(prepared);
         var confirmed = confirmation.confirm(claimed, result);
-        // 승인 결과와 복구 시도 횟수를 분리해 관측한다. UNRESOLVED가 쌓이면 복구가 막힌 것이다.
-        meters.counter("camelpay.operation.confirmation",
+        // 작업 종류·행동·결과를 나눠 관측한다. UNRESOLVED가 쌓이면 복구가 막힌 것이고,
+        // type=CANCEL·outcome=DECLINED는 내부 잔액 검사를 통과한 취소가 거절된 불일치 신호다.
+        meters.counter("camelpay.operation.confirmation", "type", prepared.operation().type().name(),
                 "action", prepared.action().name(), "outcome", confirmed.name()).increment();
         log.info("작업 확정 결과. transaction={}, action={}, result={}",
                 claimed.transactionId(), prepared.action(), confirmed);
@@ -62,9 +63,13 @@ public class PaymentOperationWorker {
     private ProviderLookupResult call(PreparedOperation prepared) {
         var operation = prepared.operation();
         try {
-            return prepared.action() == PreparedOperation.Action.EXECUTE
-                    ? gateway.approve(operation)
-                    : gateway.lookup(operation.providerOperationKey());
+            if (prepared.action() == PreparedOperation.Action.LOOKUP) {
+                return gateway.lookup(operation.providerOperationKey());
+            }
+            return switch (operation.type()) {
+                case APPROVAL -> gateway.approve(operation);
+                case CANCEL -> gateway.cancel(operation, prepared.originalProviderTransactionId());
+            };
         } catch (RuntimeException failure) {
             log.error("제공자 호출에 실패했습니다. key={}", operation.providerOperationKey(), failure);
             return new Unknown(operation.providerOperationKey(), "호출 예외: " + failure.getClass().getSimpleName());

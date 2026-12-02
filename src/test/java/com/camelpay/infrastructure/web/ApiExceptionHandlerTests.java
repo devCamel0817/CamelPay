@@ -2,6 +2,7 @@ package com.camelpay.infrastructure.web;
 
 import com.camelpay.order.application.OrderService;
 import com.camelpay.payment.application.PaymentApprovalService;
+import com.camelpay.payment.application.PaymentCancelService;
 import com.camelpay.payment.application.PaymentService;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -29,6 +30,7 @@ class ApiExceptionHandlerTests {
     @MockitoBean OrderService orders;
     @MockitoBean PaymentService payments;
     @MockitoBean PaymentApprovalService approvals;
+    @MockitoBean PaymentCancelService cancels;
 
     @Test
     void returnsProblemDetailWithCodeForSpringMvcErrors() throws Exception {

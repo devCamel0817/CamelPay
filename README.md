@@ -4,7 +4,7 @@ PG 응답이 유실되거나 같은 요청이 동시에 들어와도 **돈이 �
 
 `Java 21` `Spring Boot 4.1` `Spring MVC` `JPA` `PostgreSQL 18` `Flyway` `Testcontainers`
 
-> **현재 상태 (2026-09-22):** 주문·결제 생성부터 **멱등 승인 접수 → 실행 큐 → 결과·원장 원자적 확정 → 결과 불명(UNKNOWN) 조회 복구**까지 구현했습니다. 취소, 웹훅, 대사, 정산은 설계를 마쳤고 다음 구현 대상입니다. 아래 문서는 구현한 내용과 설계를 구분해 표시합니다.
+> **현재 상태 (2026-12-02):** 주문·결제 생성부터 **멱등 승인·취소 접수 → 실행 큐 → 결과·원장 원자적 확정 → 결과 불명(UNKNOWN) 조회 복구와 같은 키 재전송**까지 구현했습니다. 웹훅, 대사, 정산은 설계를 마쳤고 다음 구현 대상입니다. 아래 문서는 구현한 내용과 설계를 구분해 표시합니다.
 
 ## 풀려는 문제
 
@@ -24,7 +24,7 @@ PG 응답이 유실되거나 같은 요청이 동시에 들어와도 **돈이 �
 | 주문·결제 생성, 불변식, DB 제약 | **완료** |
 | 결제 작업(PaymentTransaction) 모델과 가짜 PG 계약 | **완료** |
 | 승인: 멱등 접수 → 실행 큐 → 결과·원장 확정 → UNKNOWN 조회 복구 | **완료** |
-| 취소·부분취소 | 다음 작업 |
+| 취소·부분취소: 같은 흐름 + 취소 분개, 결과 불명 작업의 같은 키 재전송 | **완료** |
 | 웹훅·inbox, 주문 결제 요약 projection | 설계 완료 |
 | 거래·내부 원장 대사, 운영 재처리 | 설계 완료 |
 | 지급 가능 전환, 정산 명세·예약, 모의 지급 | 설계 완료 |
@@ -92,8 +92,8 @@ sequenceDiagram
 |---|---|---|---|---|
 | 승인 성공 | APPROVED, 승인 100,000 / 취소 0 | APPROVAL 100,000 SUCCEEDED | 차변 PG_CLEARING 100,000 / 대변 MERCHANT_PENDING 100,000 | **구현** |
 | 같은 멱등키로 재요청 | 변경 없음 | 기존 결과 반환 | 추가 없음 | **구현** |
-| 부분취소 성공 | PARTIALLY_CANCELED, 취소 30,000 / 잔액 70,000 | CANCEL 30,000 SUCCEEDED | 차변 MERCHANT_PENDING 30,000 / 대변 PG_CLEARING 30,000 | 설계 |
-| 잔액 취소 성공 | CANCELED, 취소 100,000 / 잔액 0 | CANCEL 70,000 SUCCEEDED | 차변 MERCHANT_PENDING 70,000 / 대변 PG_CLEARING 70,000 | 설계 |
+| 부분취소 성공 | PARTIALLY_CANCELED, 취소 30,000 / 잔액 70,000 | CANCEL 30,000 SUCCEEDED | 차변 MERCHANT_PENDING 30,000 / 대변 PG_CLEARING 30,000 | **구현** |
+| 잔액 취소 성공 | CANCELED, 취소 100,000 / 잔액 0 | CANCEL 70,000 SUCCEEDED | 차변 MERCHANT_PENDING 70,000 / 대변 PG_CLEARING 70,000 | **구현** |
 
 원장 게시는 `MANDATORY`로 호출자의 확정 트랜잭션에 참여합니다. 분리하면 원장만 남거나 금액만 남는 불일치가 생깁니다. 주문 원금은 취소 후에도 100,000원이며, 분개는 게시 후 수정·삭제하지 않고 정정이 필요하면 역분개를 추가합니다. 계정 체계와 대사·정산 규칙은 [도메인 설계](docs/domain-design.md)에 있습니다.
 
@@ -109,7 +109,7 @@ sequenceDiagram
 - 시간은 주입한 `Clock`으로 움직입니다. 작업자는 스케줄러를 끄고 **한 회씩 직접 실행**하므로 lease 만료와 재조회 간격에 `sleep`이 없습니다.
 - 커밋 시점 제약은 실제로 커밋해 확인합니다. 테스트의 자동 롤백으로 실패를 가리지 않습니다.
 
-`.\gradlew.bat test` 기준 **11개 클래스 79개 테스트**가 실행됩니다.
+`.\gradlew.bat test` 기준 **12개 클래스 92개 테스트**가 실행됩니다. 푸시와 PR마다 GitHub Actions에서도 같은 테스트를 실행합니다.
 
 ### 승인과 장애 복구
 
@@ -120,9 +120,26 @@ sequenceDiagram
 | 외부 성공 후 원장 게시가 실패 | 금액만 반영되고 원장이 비거나 그 반대 | 같은 로컬 트랜잭션 전체 롤백 → lease 만료 후 조회로 한 번만 확정 | `rollsBackWholeConfirmationWhenLedgerPostingFailsAndRecoversByLookup` |
 | 확정 거절 | 실패한 승인이 금액·원장에 반영됨 | 작업만 FAILED, Payment READY, 분개 없음. 새 키로 재시도 가능 | `keepsPaymentReadyWhenProviderDeclines` |
 | 제공자에 기록이 없음(NOT_FOUND) | 미실행을 실패로 확정 | UNKNOWN 유지, 후속 승인 차단, 지수 backoff 재조회 | `keepsUnknownWhenProviderHasNoRecordAndBlocksFurtherApprovals` |
+| NOT_FOUND가 계속됨 | 결제가 영구히 막히거나, 새 키로 재승인해 이중 승인 | 연속 3회 NOT_FOUND + 제공자 키 보장 기간 안이면 **같은 작업 키로** 재전송 | `resendsApprovalWithSameKeyAfterRepeatedNotFound` |
 | 만료된 lease의 늦은 응답, 종결된 작업에 중복 확정 | 분개·금액 이중 반영 | lease 토큰 확인과 종단 상태 검사 | `ignoresResponsesFromExpiredOrCompletedLease` |
 
 > 원장 실패 주입은 `ALTER TABLE ... CHECK (false) NOT VALID`로 게시만 실패시켜 확인합니다. 외부는 이미 성공한 상태에서 내부만 롤백되고, 조회 복구까지 마친 뒤 **승인 호출 1회·분개 1건**으로 끝나는 것을 단언합니다.
+
+### 취소와 같은 키 재전송
+
+([ADR-0010](docs/adr/0010-cancel-execution-and-same-key-resend.md))
+
+| 상황 | 막지 않으면 | 막는 장치 | 테스트 |
+|---|---|---|---|
+| 부분취소 후 잔액 전체취소 | 승인액 전체를 다시 취소하거나 분개가 어긋남 | 금액을 항상 명시. 작업·누계·취소 분개를 한 트랜잭션으로 확정 | `partiallyCancelsThenCancelsRemainingWithBalancedJournals` |
+| 전액 취소 성공 후 응답을 잃고 같은 키로 재요청 | 잔액 0이라 '잔액 부족'으로 거절됨 | 키 충돌 판정이 잔액 검사보다 먼저 | `returnsStoredResultForSameKeyAndRejectsSameKeyWithDifferentAmount` |
+| 서로 다른 키의 동시 취소 합계가 잔액 초과 | 승인액보다 많이 환불 | Payment 행 잠금 + 결제당 활성 작업 하나 | `acceptsOnlyOneOfConcurrentCancelsWithDifferentKeys` |
+| 승인 전 취소, 잔액·승인액 초과 | 없는 돈을 환불 | 422 `PAYMENT_NOT_APPROVED`·`CANCEL_AMOUNT_EXCEEDS_REMAINING`, 흔적 없이 롤백 | `rejectsCancelBeforeApprovalBeyondRemainingAndMalformedRequests` |
+| 취소 확정 거절 | 거절된 취소가 금액·원장에 반영됨 | 작업만 FAILED. 내부 검사를 통과한 취소의 거절은 불일치 신호로 로그 | `keepsPaymentUnchangedWhenProviderDeclinesCancel` |
+| PG는 취소했는데 응답 유실 | 실패로 처리하고 다시 취소 | UNKNOWN 유지 후 조회로만 확정 | `recoversLostCancelResponseThroughLookupWithoutResending` |
+| 적용 전 타임아웃으로 NOT_FOUND가 계속됨 | 환불이 무기한 멈춤 | 연속 3회 NOT_FOUND면 같은 키로 재전송. 금액 효과는 한 번 | `resendsCancelWithSameKeyAfterRepeatedNotFoundAndAppliesOnce` |
+| 제공자의 키 보장 기간이 지남 | 재전송이 새 거래로 처리되어 이중 취소 | 재전송하지 않고 UNKNOWN 유지 | `doesNotResendAfterProviderIdempotencyWindowExpires` |
+| 외부 취소 성공이 내부 잔액과 어긋남 | 예외 → 롤백 → 조회 → 예외가 끝없이 반복 | 확정하지 않고 `INVARIANT_VIOLATION`으로 격리, 재전송 대상에서 제외 | `isolatesProviderSuccessThatBreaksInternalBalance` |
 
 ### 멱등 접수
 
@@ -163,6 +180,7 @@ sequenceDiagram
 | 파일 | 다루는 범위 |
 |---|---|
 | [PaymentApprovalFlowIntegrationTests](src/test/java/com/camelpay/PaymentApprovalFlowIntegrationTests.java) | 승인 실행·확정·장애 복구 |
+| [PaymentCancelFlowIntegrationTests](src/test/java/com/camelpay/PaymentCancelFlowIntegrationTests.java) | 취소 접수·실행·확정, 같은 키 재전송 |
 | [PaymentApprovalIntegrationTests](src/test/java/com/camelpay/PaymentApprovalIntegrationTests.java) | 멱등 접수 API와 충돌 계약 |
 | [LedgerIntegrationTests](src/test/java/com/camelpay/LedgerIntegrationTests.java) | 원장 게시·균형·불변성 |
 | [PaymentTransactionIntegrationTests](src/test/java/com/camelpay/PaymentTransactionIntegrationTests.java) | 작업 저장·DB 제약·마이그레이션 |
@@ -224,7 +242,7 @@ sequenceDiagram
 
 ## 설계 결정 (ADR)
 
-ADR마다 검토한 대안과 trade-off를 함께 기록했습니다. 0001~0005는 전체 설계안이고, 0006~0009는 현재 구현에 적용한 결정입니다.
+ADR마다 검토한 대안과 trade-off를 함께 기록했습니다. 0001~0005는 전체 설계안이고, 0006~0010은 현재 구현에 적용한 결정입니다.
 
 | ADR | 결정 | 상태 |
 |---|---|---|
@@ -237,6 +255,7 @@ ADR마다 검토한 대안과 trade-off를 함께 기록했습니다. 0001~0005�
 | [0007](docs/adr/0007-failure-classification-and-error-response.md) | HTTP를 모르는 실패 분류와 `code`를 포함한 오류 응답 계약 | Accepted |
 | [0008](docs/adr/0008-payment-transaction-and-fake-gateway.md) | 결제 작업 저장 모델, DB 불변성 방어, 가짜 PG 결과 계약 | Accepted |
 | [0009](docs/adr/0009-approval-execution-and-minimal-ledger.md) | 멱등 승인 접수, 실행 큐와 lease, 공통 확정과 최소 원장 | Accepted |
+| [0010](docs/adr/0010-cancel-execution-and-same-key-resend.md) | 금액 명시 취소, 취소 분개, 결과 불명 작업의 같은 키 재전송 | Accepted |
 
 초기 MSA, Kafka, 분산 Saga, 전체 Event Sourcing은 의도적으로 도입하지 않았습니다. 결제 확정과 원장 게시에는 강한 일관성이 필요하므로 단일 PostgreSQL의 로컬 트랜잭션을 사용합니다. ([ADR-0001](docs/adr/0001-modular-monolith.md))
 
@@ -311,6 +330,7 @@ Testcontainers가 PostgreSQL 18.6을 임의 포트의 별도 컨테이너로 실
 | `POST /api/payments` | 201 + READY Payment + Location | 400 `INVALID_REQUEST`, 404 `ORDER_NOT_FOUND`, 409 `PAYMENT_ALREADY_EXISTS` |
 | `GET /api/payments/{id}` | 200 + Payment | 400 `INVALID_REQUEST`, 404 `PAYMENT_NOT_FOUND` |
 | `POST /api/payments/{id}/approvals` | 202 + 작업 + Location (진행 중), 200 + 작업 (종단) | 400 `INVALID_REQUEST`, 404 `PAYMENT_NOT_FOUND`, 409 `IDEMPOTENCY_KEY_CONFLICT`·`PAYMENT_OPERATION_IN_PROGRESS`·`PAYMENT_ALREADY_APPROVED` |
+| `POST /api/payments/{id}/cancels` | 202 + 작업 + Location (진행 중), 200 + 작업 (종단) | 400 `INVALID_REQUEST`, 404 `PAYMENT_NOT_FOUND`, 409 `IDEMPOTENCY_KEY_CONFLICT`·`PAYMENT_OPERATION_IN_PROGRESS`, 422 `PAYMENT_NOT_APPROVED`·`CANCEL_AMOUNT_EXCEEDS_REMAINING` |
 | `GET /api/payment-transactions/{id}` | 200 + 작업 | 400 `INVALID_REQUEST`, 404 `PAYMENT_TRANSACTION_NOT_FOUND` |
 
 **주문·결제 생성**
@@ -325,6 +345,12 @@ Testcontainers가 PostgreSQL 18.6을 임의 포트의 별도 컨테이너로 실
 - 작업 응답은 `id`, `paymentId`, `type`, `amount`, `currency`, `status`, `providerTransactionId`, `failureCode`, `requestedAt`, `confirmedAt`입니다. 내부 PG 키·lease·오류 상세는 노출하지 않습니다.
 - 상태는 `PENDING`·`PROCESSING`·`UNKNOWN`(진행 중, 202)과 `SUCCEEDED`·`FAILED`(종단, 200)입니다. **확정 거절도 정상 처리된 작업**이므로 200 + `status=FAILED` + `failureCode`로 표현합니다.
 - 같은 키의 같은 요청은 새 작업을 만들지 않고 기존 작업을 돌려줍니다. 키를 다른 결제에 쓰면 409 `IDEMPOTENCY_KEY_CONFLICT`, 진행 중이면 409 `PAYMENT_OPERATION_IN_PROGRESS`(기존 `transactionId` 포함), 이미 승인됐으면 409 `PAYMENT_ALREADY_APPROVED`입니다.
+
+**취소**
+
+- 본문은 `{"amount": 30000}`이고 `Idempotency-Key` 헤더가 필수입니다. 금액은 항상 명시합니다. **전체취소는 남은 잔액 전부를 금액으로 보내는 요청**입니다.
+- 응답 규칙은 승인과 같습니다. 같은 키로 다른 금액을 보내면 409 `IDEMPOTENCY_KEY_CONFLICT`입니다.
+- 잔액을 넘거나 잔액이 0이면 422 `CANCEL_AMOUNT_EXCEEDS_REMAINING`이며 응답의 `remainingAmount`로 바로 재시도할 수 있습니다. 결제당 진행 중 작업은 하나이므로 부분취소는 앞선 취소가 끝난 뒤에 접수됩니다.
 
 ### 오류 응답
 
@@ -349,6 +375,8 @@ Testcontainers가 PostgreSQL 18.6을 임의 포트의 별도 컨테이너로 실
 | `IDEMPOTENCY_KEY_CONFLICT` | 409 | 같은 멱등키를 다른 요청에 재사용함. 원래 `paymentId` 포함 |
 | `PAYMENT_OPERATION_IN_PROGRESS` | 409 | 진행 중인 작업이 있음. 기존 `transactionId` 포함 |
 | `PAYMENT_ALREADY_APPROVED` | 409 | 이미 승인된 결제. 재승인하지 않음 |
+| `PAYMENT_NOT_APPROVED` | 422 | 성공한 승인이 없는 결제의 취소 |
+| `CANCEL_AMOUNT_EXCEEDS_REMAINING` | 422 | 취소 금액이 잔액을 넘음. 현재 `remainingAmount` 포함 |
 | `METHOD_NOT_ALLOWED`, `UNSUPPORTED_MEDIA_TYPE`, `NOT_FOUND` 등 | 405·415·404 등 | Spring MVC가 거절한 요청. code는 HTTP 상태 이름 |
 | `INTERNAL_ERROR` | 500 | 처리되지 않은 오류. 내부 메시지는 응답하지 않고 서버 로그에 기록 |
 
@@ -401,18 +429,24 @@ where stage <> 'DONE' and lease_expires_at is not null and lease_expires_at <= n
 
 -- 성공 작업과 분개 수가 맞는지 (결과가 비어 있어야 정상)
 select t.id from payment_transactions t
-left join ledger_journals j on j.source_id = t.id and j.posting_role = 'APPROVAL'
-where t.status = 'SUCCEEDED' and t.type = 'APPROVAL' and j.id is null;
+left join ledger_journals j on j.source_id = t.id and j.posting_role = t.type
+where t.status = 'SUCCEEDED' and j.id is null;
+
+-- 재전송 보장 기간이 지나도록 결과 불명인 작업 (운영 확인 필요)
+select t.id, t.type, t.payment_id, o.consecutive_not_found_lookups, o.last_error_kind
+from payment_transactions t
+join payment_operation_outbox o on o.transaction_id = t.id
+where t.status = 'UNKNOWN' and t.requested_at < now() - interval '24 hours';
 ```
 
 지표는 `/actuator/metrics`에서 확인합니다.
 
 | 지표 | 의미 |
 |---|---|
-| `camelpay.operation.confirmation` | 확정 시도 결과. `action`(EXECUTE/LOOKUP)과 `outcome`(APPROVED/DECLINED/UNRESOLVED/STALE_LEASE/MISMATCHED) 태그 |
+| `camelpay.operation.confirmation` | 확정 시도 결과. `type`(APPROVAL/CANCEL), `action`(EXECUTE/LOOKUP), `outcome`(APPROVED/CANCELED/DECLINED/UNRESOLVED/STALE_LEASE/MISMATCHED/INVARIANT_VIOLATION) 태그 |
 | `camelpay.operation.confirmation.failed` | 확정 트랜잭션이 롤백된 횟수 |
 
-`UNRESOLVED`가 계속 쌓이면 복구가 막힌 것이고, `MISMATCHED`는 외부 결과가 저장된 요청과 다르다는 뜻이므로 즉시 확인이 필요합니다.
+`UNRESOLVED`가 계속 쌓이면 복구가 막힌 것이고, `MISMATCHED`는 외부 결과가 저장된 요청과 다르다는 뜻이므로 즉시 확인이 필요합니다. `INVARIANT_VIOLATION`은 외부 성공이 내부 잔액과 어긋났다는 뜻이고, `type=CANCEL·outcome=DECLINED`는 내부 검사를 통과한 취소가 거절된 것이므로 둘 다 대사 대상입니다.
 
 ---
 
@@ -420,9 +454,10 @@ where t.status = 'SUCCEEDED' and t.type = 'APPROVAL' and j.id is null;
 
 - 인증이 없는 로컬 학습용 API이며 `127.0.0.1`에 바인딩합니다. `merchantId`는 입력값일 뿐 인증된 판매자 신원이 아닙니다. 외부에 공개하기 전에 인증과 판매자별 접근 제어가 필요합니다.
 - 초기 범위는 KRW, 수수료 0, 가짜 PG와 모의 지급입니다. 실제 PG 연동, 다중 통화, 수수료·세금은 범위 밖입니다.
-- **승인만 구현했습니다.** 취소·부분취소, 웹훅, 주문 결제 요약 projection, 대사, 정산은 아직 없습니다.
+- **승인과 취소·부분취소를 구현했습니다.** 웹훅, 주문 결제 요약 projection, 대사, 정산은 아직 없습니다. 지급 가능 전환이 없으므로 취소는 항상 MERCHANT_PENDING에서 차감합니다.
+- 잔액 전체취소 모드(`ALL_REMAINING`)는 제공하지 않습니다. 클라이언트가 잔액을 금액으로 보냅니다. ([ADR-0010](docs/adr/0010-cancel-execution-and-same-key-resend.md))
 - 가짜 PG는 메모리 구현이라 기록이 인스턴스 수명 동안만 유지됩니다. 재시작하면 조회로도 확인할 수 없어 해당 작업은 결과 불명으로 남습니다.
-- **적용 전 타임아웃으로 결과 불명이 된 작업은 이번 범위에서 미해결로 남습니다.** 조회로 확인할 사실이 없기 때문이며, 새 작업을 만들거나 자동 재승인으로 우회하지 않습니다. 해당 결제의 후속 승인은 계속 막히고 위 운영 SQL과 지표로 드러냅니다.
+- **적용 전 타임아웃으로 결과 불명이 된 작업은 제공자의 키 보장 기간(가짜 PG 24시간) 안에서만 같은 키로 재전송해 종결합니다.** 기간이 지났거나 결과 불일치·내부 불변식 위반으로 격리된 작업은 미해결로 남고, 해당 결제의 후속 작업이 계속 막힙니다. 수동 종결 기능은 아직 없으며 위 운영 SQL과 지표로 드러냅니다.
 - 실행 작업자는 단일 인스턴스를 전제로 합니다. lease와 `SKIP LOCKED`로 중복 실행은 막지만 여러 인스턴스의 부하 분산은 검증하지 않았습니다.
 - 스케줄러의 주기 실행 자체는 자동 테스트가 아니라 로컬 실행으로 확인했습니다. 테스트는 스케줄러를 끄고 작업자를 직접 호출합니다.
 

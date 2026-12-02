@@ -13,6 +13,7 @@ import com.camelpay.payment.domain.TransactionType;
 import org.springframework.stereotype.Component;
 
 import java.time.Clock;
+import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -64,6 +65,13 @@ public class InMemoryPaymentGateway implements PaymentGateway, PaymentGatewaySim
         synchronized (lock) {
             return execute(operation, originalProviderTransactionId);
         }
+    }
+
+    // 인스턴스 수명 동안 키별 기록을 보관하므로 그 안에서는 같은 키의 금액 효과가 한 번뿐이다.
+    // 실제 제공자의 보장 기간은 Adapter 계약에서 확인해 넣는다.
+    @Override
+    public Duration idempotentRetransmissionWindow() {
+        return Duration.ofHours(24);
     }
 
     @Override
